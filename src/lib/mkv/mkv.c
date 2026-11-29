@@ -105,13 +105,17 @@ static int write_sec_hdr(mkv_t *kv, int sec_id, uint32_t seq)
  * @param off     记录偏移
  * @param out_id  输出 param_id
  * @param out_vlen 输出 value 长度
+ * @param val     可选: 非 NULL 且 val_cap ≥ vlen 时把 value 直接读进 val,
+ *                省掉"先校验一遍、再读一遍"的重复 I/O
+ * @param val_cap val 容量
  * @return true 记录完整且 CRC 正确
  *
  * 记录布局: [magic:2][id:4][vlen:2][value:N][crc16:2]
  * CRC 覆盖: [id:4][vlen:2][value:N]
  */
-static bool read_and_verify(mkv_t *kv, uint32_t base, uint32_t off,
-                            uint32_t *out_id, uint16_t *out_vlen)
+static bool read_and_verify_ex(mkv_t *kv, uint32_t base, uint32_t off,
+                               uint32_t *out_id, uint16_t *out_vlen,
+                               uint8_t *val, uint16_t val_cap)
 {
     uint8_t head[MKV_REC_HEAD_SIZE];
     if (fal_partition_read(kv->part, base + off, head, 8) < 0)
@@ -125,7 +129,15 @@ static bool read_and_verify(mkv_t *kv, uint32_t base, uint32_t off,
     uint16_t crc  = crc16_update(0, head+2, 6); /* id + vlen */
 
     /* 读 value 并继续算 CRC（墓碑无 value） */
-    if (!is_tomb && vlen > 0)
+    if (!is_tomb && vlen > 0 && val && val_cap >= vlen)
+    {
+        /* 调用方要这份数据: 一次读完, 直接落进它的缓冲 */
+        if (fal_partition_read(kv->part, base + off + MKV_REC_HEAD_SIZE,
+                               val, vlen) < 0)
+            return false;
+        crc = crc16_update(crc, val, vlen);
+    }
+    else if (!is_tomb && vlen > 0)
     {
         uint8_t buf[64];
         uint32_t remain = vlen;
@@ -152,6 +164,13 @@ static bool read_and_verify(mkv_t *kv, uint32_t base, uint32_t off,
     *out_id   = id;
     *out_vlen = vlen;
     return true;
+}
+
+/* 只要校验结论、不要 value 数据 (绝大多数调用者的用法) */
+static bool read_and_verify(mkv_t *kv, uint32_t base, uint32_t off,
+                            uint32_t *out_id, uint16_t *out_vlen)
+{
+    return read_and_verify_ex(kv, base, off, out_id, out_vlen, NULL, 0);
 }
 
 /* 写一条完整记录到 flash
@@ -260,6 +279,95 @@ static int gc_copy_rec(mkv_t *kv, uint32_t src, uint32_t dst, uint32_t total)
     return 0;
 }
 
+/* ─── 扫描索引 (GC / 恢复共用) ─── */
+
+/** @brief 索引项: 一个 distinct id 在扇区内的最后一条记录 (不缓存 vlen) */
+typedef struct
+{
+    uint32_t id;    /**< param_id */
+    uint32_t off;   /**< 记录相对扇区基址的偏移 */
+} mkv_map_ent_t;
+
+/**
+ * @brief 索引表容量: 物理上界与应用配置取小
+ *
+ * 物理上界 = (sector_size - 8) / 10, 即"扇区里最多能塞下多少条最小记录",
+ * distinct id 数不可能超过它。它只用来**封顶分配**, 不是容量需求 (见 mkv.h
+ * 的 MKV_GC_MAP_MAX); MKV_GC_MAP_MAX 才是应用侧按参数表规模配的容量。
+ */
+static uint32_t mkv_map_cap(mkv_t *kv)
+{
+    uint32_t cap = (kv->sector_size - MKV_SEC_HDR_SIZE) / MKV_REC_OVERHEAD;
+    return (cap > MKV_GC_MAP_MAX) ? (uint32_t)MKV_GC_MAP_MAX : cap;
+}
+
+/**
+ * @brief 扫描一个扇区, 把"每个 id 的最后一条记录"建成索引
+ *
+ * GC 迁移与批量恢复唯一的索引构建器: 正向扫描, 擦除区 / 扇区末尾终止,
+ * 半写或损坏的记录按 mkv_try_skip 跳步。同一 id 后写覆盖先写。
+ *
+ * @param kv        已初始化实例
+ * @param base      扇区基地址 (GC 扫的是非活跃的老扇区)
+ * @param map       调用方提供的索引表 (只记 id 与偏移; value 长度不入表 ——
+ *                  要用时现读 8 字节头, 堆占用从 12B/项 降到 8B/项)
+ * @param cap       map 容量 (distinct 项数上限)
+ * @param out_n     输出已用项数 (distinct id 数)
+ * @param skip_tomb 墓碑处理方式:
+ *                  true  = 不占槽: 遇到墓碑就把该 id 已有的项摘掉, 语义是
+ *                          "已删除的 id 不参与后续迁移" (GC 用; 交换删除会
+ *                          打乱项序, 反正 GC 不依赖顺序);
+ *                  false = 墓碑就是该 id 的最后一条记录, 正常入表
+ *                          (vlen=MKV_TOMBSTONE), 由调用方决定怎么处理
+ *                          (恢复用它通知上层重置默认值)
+ * @return 0 成功; MKV_ERR_MAP_FULL 索引装不下 (此时 *out_n 无意义)
+ */
+static int mkv_scan_map(mkv_t *kv, uint32_t base, mkv_map_ent_t *map,
+                        uint32_t cap, uint32_t *out_n, bool skip_tomb)
+{
+    uint32_t n   = 0;
+    uint32_t off = MKV_SEC_HDR_SIZE;
+
+    while (off + MKV_REC_OVERHEAD <= kv->sector_size)
+    {
+        uint32_t rid; uint16_t vlen;
+        if (!read_and_verify(kv, base, off, &rid, &vlen))
+        {
+            if (mkv_probe_erased(kv, base, off)) break;
+            off += mkv_try_skip(kv, base, off);
+            continue;
+        }
+
+        uint32_t i = 0;
+        while (i < n && map[i].id != rid) i++;
+
+        if (skip_tomb && vlen == MKV_TOMBSTONE)
+        {
+            if (i < n)              /* 摘掉该 id 更早的值记录 */
+            {
+                map[i] = map[n - 1];
+                n--;
+            }
+        }
+        else
+        {
+            if (i == n)
+            {
+                if (n >= cap)
+                    return MKV_ERR_MAP_FULL;
+                n++;
+            }
+            map[i].id   = rid;
+            map[i].off  = off;
+        }
+
+        off += rec_total(vlen);
+    }
+
+    *out_n = n;
+    return 0;
+}
+
 static int mkv_gc(mkv_t *kv)
 {
     uint32_t old_base = kv->active_base;
@@ -268,61 +376,54 @@ static int mkv_gc(mkv_t *kv)
     uint32_t new_base = (uint32_t)new_id * kv->sector_size;
     uint32_t new_seq  = kv->active_seq + 1;
 
-    /* 迁移表 512×8 = 4KB: 只有 GC 期间需要, 所以不再占 .bss ——
-       从堆临时借, 用完即还。这 4KB 只在一次 GC 的几毫秒内被占用,
-       其余时间留在堆里给别的模块用。
+    /* 扫描索引 (与批量恢复共用 mkv_scan_map): 每个不同 id 一个槽, 只记最后
+       一次出现的位置; 墓碑直接摘除 —— 已删除的 id 不该被搬进新扇区, 也就不
+       再占槽。容量需求是 distinct id 数, 与 sector 大小无关 (见 mkv.h 的
+       MKV_GC_MAP_MAX), 分配时以物理上界封顶 (见 mkv_map_cap)。
 
-       申请失败就放弃本次 GC (返回 -1, 由 mkv_set 原样报给上层):
-       缩小表会在下面的 map 溢出分支里静默丢记录, 那个代价比“这一条没写进去”
-       大得多。容量已由 mkv_init() 按 sector 大小校验过。 */
-    struct gc_ent
-    {
-        uint32_t id;
-        uint32_t off;
-    } *map;
-    int map_count = 0;
+       两种失败都放弃本次 GC 并如实上抛, 且都不破坏任何记录 —— 索引建不起来
+       时连目标扇区都还没擦, flash 与 kv->* 全程原样 (MKV_ERR_MAP_FULL 会
+       被上层反复重试, 不能每次都白擦一遍):
+         - 申请不到内存 → -1          (系统整体吃紧)
+         - 表装不下     → MKV_ERR_MAP_FULL (配置项太小, 见 mkv.h) */
+    const uint32_t cap = mkv_map_cap(kv);
+    mkv_map_ent_t *map;
+    uint32_t map_count = 0;
     int ret = -1;
 
-    map = (struct gc_ent *)system_malloc(sizeof(*map) * (size_t)MKV_GC_MAP_MAX);
+    map = (mkv_map_ent_t *)system_malloc(sizeof(*map) * (size_t)cap);
     if (!map)
         return -1;
+
+    /* 扫描旧 sector, 建"每个 id 最后一条"的索引 (先建索引、再擦新扇区:
+       容量不足时扇区还没被动过, 重试不会重复擦写) */
+    {
+        int map_ret = mkv_scan_map(kv, old_base, map, cap, &map_count, true);
+        if (map_ret != 0)
+        {
+            ret = map_ret;      /* MKV_ERR_MAP_FULL: 原样报给上层 */
+            goto out;
+        }
+    }
 
     if (fal_partition_erase(kv->part, new_base, kv->sector_size) < 0)
         goto out;
 
-    /* 扫描旧 sector, 记录每个 id 最后一次出现 */
-    uint32_t scan = MKV_SEC_HDR_SIZE;
-    while (scan + MKV_REC_OVERHEAD <= kv->sector_size)
-    {
-        uint32_t rid; uint16_t vlen;
-        if (!read_and_verify(kv, old_base, scan, &rid, &vlen))
-        {
-            if (mkv_probe_erased(kv, old_base, scan)) break;
-            scan += mkv_try_skip(kv, old_base, scan);
-            continue;
-        }
-
-        int found = -1;
-        for (int i = 0; i < map_count; i++)
-            if (map[i].id == rid) { found = i; break; }
-        if (found >= 0)
-            map[found].off = scan;
-        else if (map_count < MKV_GC_MAP_MAX)
-            { map[map_count].id=rid; map[map_count].off=scan; map_count++; }
-        else
-            goto out; /* map 溢出: mkv_init 已校验, 此处理论不可达 */
-
-        scan += rec_total(vlen);
-    }
-
-    /* 复制有效记录到新 sector (分块流式搬运, 无 value 尺寸上限) */
+    /* 复制有效记录到新 sector (分块流式搬运, 无 value 尺寸上限)。
+       索引里只有偏移, 长度现读 8 字节头 —— 比再验一遍完整 CRC 便宜得多;
+       本次 GC 期间没有别的写者 (save/delete 由框架锁串行化)。 */
     uint32_t off = MKV_SEC_HDR_SIZE;
-    for (int i = 0; i < map_count; i++)
+    for (uint32_t i = 0; i < map_count; i++)
     {
-        uint32_t rid; uint16_t vlen;
-        if (!read_and_verify(kv, old_base, map[i].off, &rid, &vlen))
+        uint8_t head[MKV_REC_HEAD_SIZE];
+        if (fal_partition_read(kv->part, old_base + map[i].off, head,
+                               sizeof(head)) < 0)
             continue;
-        if (vlen == MKV_TOMBSTONE) continue;
+        if (r16(head) != MKV_REC_MAGIC)
+            continue;       /* 头不可信: 不按它的 vlen 搬字节 */
+        uint16_t vlen = r16(head + 6);
+        if (vlen == MKV_TOMBSTONE)
+            continue;       /* skip_tomb=true 下不会出现, 仅防老扇区被动过 */
 
         uint32_t total = rec_total(vlen);
         if (off + total > kv->sector_size)
@@ -371,9 +472,11 @@ int mkv_init(mkv_t *kv, const char *fal_part_name)
     kv->sector_count = (uint8_t)(kv->part->len / kv->sector_size);
     if (kv->sector_count < 2) return -1;  /* GC 至少需要 2 个 sector */
 
-    /* 一个 sector 最多容纳 (sector_size - 8)/10 条最小记录, 必须 ≤ map 容量 */
-    if ((kv->sector_size - MKV_SEC_HDR_SIZE) / MKV_REC_OVERHEAD > MKV_GC_MAP_MAX)
-        return -1;
+    /* 这里**不**按 sector 大小校验 MKV_GC_MAP_MAX。迁移表按 distinct id 数计,
+       (sector_size - 8)/10 只是这个数的物理上界 (每条记录都换了新 id 才够得
+       着), 拿上界当容量需求会误杀“调大 MKV_SECTOR_MULT 但参数不多”的配置。
+       真实需求取决于参数表规模, 容量不足由 mkv_gc() 以 MKV_ERR_MAP_FULL
+       报告, 该路径不丢记录。 */
 
     /* 扫描全部 sector header，找到 seq 最大的活跃 sector */
     int      best_id = 0;
@@ -443,38 +546,91 @@ int mkv_scan(mkv_t *kv, mkv_scan_cb cb, void *user)
 {
     if (!kv || !kv->initialized || !cb) return -1;
 
-    uint32_t off = MKV_SEC_HDR_SIZE;
-    uint8_t buf[128];          /* 栈缓冲区: 单条 value 超过此尺寸时本轮不回调 */
-    int incomplete = 0;        /* 存在超大记录 → 返回 >0, 由调用方回退逐条读 */
+    /* ═══ 两遍式恢复 ═══
+       第一遍与 GC 共用 mkv_scan_map 建索引 (每项只有 id 与偏移, 每个 id 只留
+       最后一条); 第二遍按索引逐条按需取值。好处:
+         - 每个 id 只回调一次: 历史版本 (已被后续写入覆盖的旧记录) 不再回调;
+         - value 尺寸不受栈缓冲限制, 大 BLOB/STRING 一次就能完整恢复;
+         - 索引不存 value 也不存长度, 比"把全部参数值读进 RAM"省得多。
+       索引与值缓冲都从堆临时借出, 用完即还; 前半程 (建索引/校验扇区) 失败
+       时一条都没回调, 由上层回退逐条 load; 第二遍中途申请缓冲失败则带着
+       已回调的部分退出, 兜底路径会以权威值覆盖, 重复提交无副作用。 */
 
-    while (off + MKV_REC_OVERHEAD <= kv->sector_size)
+    const uint32_t cap = mkv_map_cap(kv);
+
+    mkv_map_ent_t *map = NULL;
+    uint8_t  *vbuf      = NULL;
+    uint16_t  vbuf_cap  = 0;
+    uint32_t  map_count = 0;
+    int       ret       = 1;   /* 默认: 本次批量未完成, 需上层走兜底 */
+
+    const uint32_t base = kv->active_base;
+    const uint32_t seq0 = kv->active_seq;
+
+    map = (mkv_map_ent_t *)system_malloc(sizeof(*map) * (size_t)cap);
+    if (!map)
+        return 1;
+
+    /* ---- 第一遍: 建索引 (同一 id 后写覆盖先写, 只留最后一条; 墓碑保留,
+            第二遍以 len=0 通知上层重置默认值) ---- */
+    if (mkv_scan_map(kv, base, map, cap, &map_count, false) != 0)
+        goto out;       /* 索引装不下: 一条都不回调, 交回逐条 load */
+
+    /* ---- 两遍之间若发生了 GC, 索引里的偏移已指向被擦掉的旧扇区。
+            用扇区头 seq 校验一次: 变了就整体放弃, 让上层走逐条 load
+            (那条路径每次调用都重新定位, 不会用到失效偏移)。 ---- */
     {
-        uint32_t rid; uint16_t vlen;
-        if (!read_and_verify(kv, kv->active_base, off, &rid, &vlen))
+        uint32_t seq_now;
+        if (!read_sec_hdr(kv, (int)(base / kv->sector_size), &seq_now) ||
+            seq_now != seq0)
+            goto out;
+    }
+
+    /* ---- 第二遍: 按索引逐条按需取值 ----
+       索引里不存 vlen: 每条先读 8 字节头现取长度, 再决定值缓冲要不要长。
+       值缓冲按需增长, 峰值只等于"到目前为止最大的那条 value", 常态下是
+       一次小分配, 只有真的存在大 BLOB 时才会长到它的尺寸。 */
+    for (uint32_t i = 0; i < map_count; i++)
+    {
+        const uint32_t roff = base + map[i].off;
+        uint8_t head[MKV_REC_HEAD_SIZE];
+        if (fal_partition_read(kv->part, roff, head, sizeof(head)) < 0)
+            continue;                       /* 读失败: 跳过这一条 */
+        if (r16(head) != MKV_REC_MAGIC)
+            continue;                       /* 头损坏: 不可信 vlen, 不分配 */
+
+        uint16_t vlen = r16(head + 6);
+        if (vlen == 0 || vlen == MKV_TOMBSTONE)
         {
-            if (mkv_probe_erased(kv, kv->active_base, off)) break;
-            off += mkv_try_skip(kv, kv->active_base, off);
+            cb(map[i].id, NULL, 0, user);   /* 墓碑: 让上层重置为默认值 */
             continue;
         }
+        if (vlen > kv->sector_size - MKV_REC_OVERHEAD)
+            continue;                       /* 长度超出扇区容量: 头不可信 */
 
-        if (vlen == MKV_TOMBSTONE) {
-            cb(rid, NULL, 0, user);
-        } else if (vlen > 0) {
-            if (vlen <= sizeof(buf)) {
-                fal_partition_read(kv->part,
-                                   kv->active_base + off + MKV_REC_HEAD_SIZE,
-                                   buf, vlen);
-                cb(rid, buf, vlen, user);
-            } else {
-                /* 单条 value 大于扫描缓冲, 无法向回调提供完整数据。
-                   旧实现静默跳过, 导致大 BLOB/STRING "能存不能恢复";
-                   此处置标志, 末尾返回 >0 让调用方改走逐条读 */
-                incomplete = 1;
-            }
+        if (vlen > vbuf_cap)
+        {
+            uint8_t *nb = (uint8_t *)system_malloc(vlen);
+            if (!nb)
+                goto out;   /* 已回调的局部结果幂等, 兜底会以权威值覆盖 */
+            if (vbuf) system_free(vbuf);
+            vbuf     = nb;
+            vbuf_cap = vlen;
         }
-        off += rec_total(vlen);
+
+        uint32_t rid;
+        if (!read_and_verify_ex(kv, base, map[i].off, &rid, &vlen, vbuf, vbuf_cap))
+            continue;   /* 两遍之间记录被破坏: 跳过这一条, 不影响其余 */
+        if (vlen == MKV_TOMBSTONE || vlen > vbuf_cap)
+            continue;   /* 与预读的头不符 (数据在两遍之间被动过) */
+        cb(rid, vbuf, vlen, user);
     }
-    return incomplete ? 1 : 0;
+    ret = 0;
+
+out:
+    if (vbuf) system_free(vbuf);
+    system_free(map);
+    return ret;
 }
 
 int mkv_get(mkv_t *kv, uint32_t id, uint8_t *buf, uint16_t max_len)
@@ -518,12 +674,15 @@ int mkv_get(mkv_t *kv, uint32_t id, uint8_t *buf, uint16_t max_len)
 int mkv_set(mkv_t *kv, uint32_t id, const uint8_t *data, uint16_t len)
 {
     if (!kv || !kv->initialized || !data) return -1;
-    if (len == MKV_TOMBSTONE) return -1;
+    /* len==0 存得住却读不回来 (mkv_get 对 vlen==0 返回 0, 与"不存在"无法区分),
+       直接拒绝 —— 删除请用 mkv_del */
+    if (len == 0 || len == MKV_TOMBSTONE) return -1;
 
     uint32_t total = rec_total(len);
     if (kv->write_offset + total > kv->sector_size)
     {
-        if (mkv_gc(kv) < 0) return -1;
+        int gr = mkv_gc(kv);
+        if (gr < 0) return gr;   /* 含 MKV_ERR_MAP_FULL, 原样上抛以便定位 */
         if (kv->write_offset + total > kv->sector_size) return -1;
     }
 
@@ -541,7 +700,8 @@ int mkv_del(mkv_t *kv, uint32_t id)
     uint32_t total = rec_total(0);
     if (kv->write_offset + total > kv->sector_size)
     {
-        if (mkv_gc(kv) < 0) return -1;
+        int gr = mkv_gc(kv);
+        if (gr < 0) return gr;   /* 含 MKV_ERR_MAP_FULL, 原样上抛以便定位 */
         if (kv->write_offset + total > kv->sector_size) return -1;
     }
 

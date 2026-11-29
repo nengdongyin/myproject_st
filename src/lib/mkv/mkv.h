@@ -68,6 +68,13 @@
 /** @brief 墓碑标记 (value_len = 0xFFFF 表示已删除) */
 #define MKV_TOMBSTONE       0xFFFF
 
+/** @brief GC 迁移表容量不足 (活跃 sector 内 distinct id 数 > MKV_GC_MAP_MAX)
+ *
+ *  与 -1 (参数/IO 错误) 区分: 这是**配置**问题而非介质故障。返回时
+ *  flash 内容与 kv 实例状态均未改变, 该条记录未写入; 不调大
+ *  MKV_GC_MAP_MAX 则同样的写入会一直失败。 */
+#define MKV_ERR_MAP_FULL    (-2)
+
 /** @brief 最小 sector 大小 (必须 ≥ 2×最大记录) */
 #define MKV_MIN_SECTOR_SIZE 256
 
@@ -75,17 +82,32 @@
  *
  *  参数多 (512+) 或 value 大 (BLOB) 时提高倍数确保 GC 后装得下。
  *  例: W25Q64 擦除块 4KB, MULT=4 → sector=16KB, 30 sector/128KB 分区。
- *  必须整除分区总大小。 */
+ *  必须整除分区总大小。
+ *
+ *  @note 与 MKV_GC_MAP_MAX 无关: 迁移表按 distinct id 数计, 不随 sector
+ *        变大而变 (见下)。 */
 #ifndef MKV_SECTOR_MULT
 #define MKV_SECTOR_MULT 1
 #endif
 
-/** @brief GC 迁移表容量上限 (distinct id 数)
+/** @brief GC 迁移表容量 (可容纳的 distinct id 数)
  *
- *  必须 ≥ (sector_size - MKV_SEC_HDR_SIZE) / MKV_REC_OVERHEAD，否则
- *  mkv_init() 会拒绝初始化 (避免 GC 时静默丢记录)。
- *  例: 4KB sector → 最多 408 条最小记录，默认 512 覆盖并有余量；
- *      更大 sector (如 MULT=4 → 16KB) 需相应调大。 */
+ *  GC 时每个**不同** id 占一个槽: 同一 id 的多次写入只占一个 (取最后一次
+ *  出现的位置), 所以容量需求 = 活跃 sector 内出现过的不同 id 数,
+ *  与 sector 大小无关。
+ *
+ *    - 业务上界 (真实需求, 也是本宏该配多少的唯一依据):
+ *        全部参数的 param_id 总数 + 旧固件遗留的已注销 id 数。
+ *    - 物理上界: (sector_size - MKV_SEC_HDR_SIZE) / MKV_REC_OVERHEAD,
+ *        即"每条记录都换了新 id 且都用最小记录"时才够得着的天花板。
+ *        它只是上界, **不是**配置要求 —— 调大 MKV_SECTOR_MULT 不需要
+ *        跟着动本宏 (早期版本拿该上界当需求校验, 属错误约束, 已移除)。
+ *
+ *  容量不足不丢数据: mkv_gc() 在搬运任何记录之前就放弃本次 GC, 返回
+ *  MKV_ERR_MAP_FULL, flash 与实例状态原样不变, 只有这一次 set/del 失败。
+ *
+ *  例: 4KB sector 的物理上界是 408; 默认 512 对常见参数表 (数百个 id)
+ *      已有余量。参数表很大或 flash 里遗留大量旧 id 时按实际情况调大。 */
 #ifndef MKV_GC_MAP_MAX
 #define MKV_GC_MAP_MAX 512
 #endif
@@ -123,17 +145,28 @@ int mkv_init(mkv_t *kv, const char *fal_part_name);
 typedef void (*mkv_scan_cb)(uint32_t id, const uint8_t *data, uint16_t len, void *user);
 
 /**
- * @brief 正向扫描扇区，对每条有效记录调用回调
+ * @brief 批量恢复: 对每个 id 的**最新值**调用一次回调
  *
- * 扫描顺序即写入顺序。同一 id 多次出现时回调被多次调用
- * (调用方可自行覆盖——最后调用即最新值)。
- * 墓碑记录 (vlen=0xFFFF) 回调 len=0。
+ * 两遍式: 先扫描记录头建索引 (每个 id 只留最后出现的那条), 再按索引把值
+ * 读出来回调。因此
+ *   - 历史版本 (已被后续写入覆盖的旧记录) **不会**回调 —— 每个 id 恰好一次;
+ *   - value 尺寸不受限制, 大 BLOB/STRING 同样能一次性完整恢复;
+ *   - 回调顺序是 id 首次出现的顺序, 不是写入顺序 (与“谁覆盖谁”无关)。
+ * 墓碑记录 (vlen=0xFFFF) 回调 len=0, 调用方据此把该 id 重置为默认值。
+ *
+ * 索引表从堆临时借出 (每项只有 id+偏移, 不缓存 value 长度), 用完即还; 只存
+ * 索引不存值, 因此峰值内存远小于“把全部参数值读进 RAM”。
  *
  * @param kv   已初始化实例
  * @param cb   回调
  * @param user 透传
- * @return 0 成功; 1 存在单条 value 超过内部扫描缓冲 (本次未回调，调用方
- *         应改用逐条读); -1 参数错误
+ * @return 0  全部 id 的最新值已回调完成;
+ *         1  本次批量未完成, 需调用方回退逐条读 —— 索引表申请不到内存、
+ *            distinct id 数超过 MKV_GC_MAP_MAX、扫描期间活跃 sector 被 GC
+ *            轮转 (索引失效), 或读取大 value 时值缓冲申请失败。注意**可能
+ *            已回调部分记录**: 回退路径按条目真实容量重读并以权威值覆盖,
+ *            重复提交无副作用;
+ *        -1  参数错误
  */
 int mkv_scan(mkv_t *kv, mkv_scan_cb cb, void *user);
 
@@ -161,8 +194,9 @@ int mkv_get(mkv_t *kv, uint32_t id, uint8_t *buf, uint16_t max_len);
  * @param kv   已初始化的实例
  * @param id   参数 ID
  * @param data 值数据
- * @param len  值长度 (0~65534, 不能为 0xFFFF)
- * @return 0 成功，-1 失败
+ * @param len  值长度 (1~65534; 0 与 0xFFFF 都被拒，前者与墓碑无法区分)
+ * @return 0 成功; -1 失败; MKV_ERR_MAP_FULL GC 迁移表容量不足 (记录未写入,
+ *         flash 与实例状态未变, 需调大 MKV_GC_MAP_MAX)
  */
 int mkv_set(mkv_t *kv, uint32_t id, const uint8_t *data, uint16_t len);
 
@@ -173,7 +207,8 @@ int mkv_set(mkv_t *kv, uint32_t id, const uint8_t *data, uint16_t len);
  *
  * @param kv 已初始化的实例
  * @param id 参数 ID
- * @return 0 成功，-1 失败
+ * @return 0 成功; -1 失败; MKV_ERR_MAP_FULL GC 迁移表容量不足 (墓碑未写入,
+ *         flash 与实例状态未变, 需调大 MKV_GC_MAP_MAX)
  */
 int mkv_del(mkv_t *kv, uint32_t id);
 

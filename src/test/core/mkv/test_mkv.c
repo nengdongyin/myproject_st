@@ -14,6 +14,7 @@
 #include "test_suite.h"
 #include "mkv.h"
 #include "mock_fal.h"
+#include <string.h>
 
 /* ── 每个用例独立复位 (默认 4KB×2 sector; 单用例可覆盖) ── */
 void mkv_setup(void)    { mock_fal_reset(4096, 4096 * 2); }
@@ -132,6 +133,131 @@ static void test_smallest_sector_gc(void)
     }
 }
 
+/* ─── 批量恢复: 索引式两遍扫描 ─── */
+
+typedef struct
+{
+    int      calls;            /**< 回调总次数 */
+    int      count[16];        /**< 按 id 计数 (只关心低位 id) */
+    uint16_t len_by_id[16];    /**< 按 id 记录最后得到的长度 */
+    uint8_t  val_by_id[16][8]; /**< 按 id 记录前 8 字节 */
+    int      tomb_calls;       /**< 墓碑回调次数 (len==0) */
+    uint16_t big_len;          /**< 超过 8B 的 value 的长度 */
+    uint8_t  big_head[4];      /**< 超过 8B 的 value 的前 4 字节 */
+} scan_rec_t;
+
+static void scan_rec_cb(uint32_t id, const uint8_t *data, uint16_t len, void *user)
+{
+    scan_rec_t *r = (scan_rec_t *)user;
+    r->calls++;
+    if (id < 16) r->count[id]++;
+
+    if (!data || len == 0) { r->tomb_calls++; return; }
+
+    if (len > sizeof(r->val_by_id[0]))
+    {
+        r->big_len = len;
+        memcpy(r->big_head, data, sizeof(r->big_head));
+        return;
+    }
+    if (id < 16)
+    {
+        r->len_by_id[id] = len;
+        memcpy(r->val_by_id[id], data, len);
+    }
+}
+
+/* 同一 id 写多次: 只有最新值该被回调 (历史版本不再回调) */
+static void test_scan_latest_only(void)
+{
+    mkv_t kv;
+    TEST_ASSERT_EQUAL_INT(0, mkv_init(&kv, MOCK_PART_NAME));
+
+    uint8_t v1[4] = {1, 1, 1, 1};
+    uint8_t v2[4] = {2, 2, 2, 2};
+    uint8_t v3[4] = {3, 3, 3, 3};
+    TEST_ASSERT_EQUAL_INT(0, mkv_set(&kv, 5, v1, 4));
+    TEST_ASSERT_EQUAL_INT(0, mkv_set(&kv, 5, v2, 4));
+    TEST_ASSERT_EQUAL_INT(0, mkv_set(&kv, 5, v3, 4));
+    TEST_ASSERT_EQUAL_INT(0, mkv_set(&kv, 6, v1, 4));
+
+    scan_rec_t r; memset(&r, 0, sizeof(r));
+    TEST_ASSERT_EQUAL_INT(0, mkv_scan(&kv, scan_rec_cb, &r));
+
+    TEST_ASSERT_EQUAL_INT(1, r.count[5]);   /* 3 条记录 → 1 次回调 */
+    TEST_ASSERT_EQUAL_INT(1, r.count[6]);
+    TEST_ASSERT_EQUAL_INT(2, r.calls);
+    TEST_ASSERT_EQUAL_INT(4, (int)r.len_by_id[5]);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(v3, r.val_by_id[5], 4);  /* 取最新值 */
+}
+
+/* >128B 的大 value: 旧实现只置 incomplete 不回调, 现在必须完整回调 */
+static void test_scan_large_value(void)
+{
+    mkv_t kv;
+    TEST_ASSERT_EQUAL_INT(0, mkv_init(&kv, MOCK_PART_NAME));
+
+    uint8_t blob[600];
+    for (int i = 0; i < (int)sizeof(blob); i++)
+        blob[i] = (uint8_t)(i * 3 + 1);
+    TEST_ASSERT_EQUAL_INT(0, mkv_set(&kv, 7, blob, (uint16_t)sizeof(blob)));
+
+    scan_rec_t r; memset(&r, 0, sizeof(r));
+    TEST_ASSERT_EQUAL_INT(0, mkv_scan(&kv, scan_rec_cb, &r));
+    TEST_ASSERT_EQUAL_INT(1, r.calls);
+    TEST_ASSERT_EQUAL_INT(600, (int)r.big_len);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(blob, r.big_head, 4);
+}
+
+/* 墓碑是该 id 的最新记录 → 回调一次 len=0 (上层据此重置默认值) */
+static void test_scan_tombstone(void)
+{
+    mkv_t kv;
+    TEST_ASSERT_EQUAL_INT(0, mkv_init(&kv, MOCK_PART_NAME));
+
+    uint8_t v[4] = {9, 9, 9, 9};
+    TEST_ASSERT_EQUAL_INT(0, mkv_set(&kv, 3, v, 4));
+    TEST_ASSERT_EQUAL_INT(0, mkv_del(&kv, 3));
+
+    scan_rec_t r; memset(&r, 0, sizeof(r));
+    TEST_ASSERT_EQUAL_INT(0, mkv_scan(&kv, scan_rec_cb, &r));
+
+    TEST_ASSERT_EQUAL_INT(1, r.calls);   /* 值记录被墓碑覆盖, 只剩一条 */
+    TEST_ASSERT_EQUAL_INT(1, r.tomb_calls);
+    TEST_ASSERT_EQUAL_INT(1, r.count[3]);
+}
+
+/* GC 之后扫描结果必须与逐条 mkv_get 一致, 且每个 id 恰好一次 */
+static void test_scan_matches_get_after_gc(void)
+{
+    mkv_t kv;
+    TEST_ASSERT_EQUAL_INT(0, mkv_init(&kv, MOCK_PART_NAME));
+
+    uint32_t seq0 = kv.active_seq;
+    uint32_t id = 1, last_ok = 0;
+    uint8_t  v[4];
+    while (kv.active_seq == seq0 && id < 300)
+    {
+        v[0] = (uint8_t)id; v[1] = (uint8_t)(id >> 8); v[2] = 0; v[3] = 0;
+        if (mkv_set(&kv, id, v, 4) == 0) last_ok = id;
+        id++;
+    }
+    TEST_ASSERT_TRUE_MESSAGE(kv.active_seq > seq0, "GC 未触发");
+
+    scan_rec_t r; memset(&r, 0, sizeof(r));
+    TEST_ASSERT_EQUAL_INT(0, mkv_scan(&kv, scan_rec_cb, &r));
+
+    TEST_ASSERT_EQUAL_INT((int)last_ok, r.calls);
+    for (uint32_t i = 1; i <= last_ok && i < 16; i++)
+    {
+        uint8_t got[8];
+        int n = mkv_get(&kv, i, got, sizeof(got));
+        TEST_ASSERT_EQUAL_INT(1, r.count[i]);
+        TEST_ASSERT_EQUAL_INT(n, (int)r.len_by_id[i]);
+        TEST_ASSERT_EQUAL_UINT8_ARRAY(got, r.val_by_id[i], (size_t)n);
+    }
+}
+
 /* ═════════════════════════════ Runner ═════════════════════════════ */
 
 int mkv_run_all_tests(void)
@@ -141,6 +267,10 @@ int mkv_run_all_tests(void)
     RUN_TEST(test_gc_preserves_large_value);
     RUN_TEST(test_gc_preserves_many_ids);
     RUN_TEST(test_smallest_sector_gc);
+    RUN_TEST(test_scan_latest_only);
+    RUN_TEST(test_scan_large_value);
+    RUN_TEST(test_scan_tombstone);
+    RUN_TEST(test_scan_matches_get_after_gc);
     return UNITY_END();
 }
 

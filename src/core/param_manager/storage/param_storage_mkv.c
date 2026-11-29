@@ -26,6 +26,23 @@ typedef struct
 /** @brief 全局存储实例池 */
 static mkv_storage_ctx_t g_ctx[MAX_INSTANCES];
 
+/** @brief 批量恢复时是否把墓碑 (已从存储删除的 id) 推给参数框架
+ *
+ *  1 (默认) = 推: 框架收到 len==0 → 把该参数**重置为默认值**。这是运行期
+ *      换 set / 丢弃未保存修改 (UserSetLoad → param_load_all) 的正确性所需:
+ *      那时缓存里是上一个 set 的值, 不重置就会残留。上电加载时缓存本来就是
+ *      默认值, 这一次回调是空操作。
+ *  0 = 跳过: 每个已删除 id 省一次 sink 回调 (参数锁 + 条目查找 + 写默认值)。
+ *      **只有在本产品从不运行期换 set、param_load_all 只在上电跑一次时**才能
+ *      置 0 —— 否则"已从存储删除的参数"会保留旧值而不回默认值。
+ *
+ *  @note 置 0 只省掉回调, 不省 mkv 内部为取长度而做的 8 字节头读; 要连那次
+ *        读一起省, 需要让 mkv_scan 以 skip_tomb=true 建索引 (见 mkv.c 的
+ *        mkv_scan_map), 那会动到 mkv.h 的公开签名。 */
+#ifndef PARAM_MKV_RESTORE_TOMB
+#define PARAM_MKV_RESTORE_TOMB 1
+#endif
+
 /* 分区索引→分区名 的映射与 MAX_INSTANCES 断言由 param_storage_common.h 提供;
    启动分区索引读写与 FAL 惰性初始化由 param_storage_fal.h 提供 */
 
@@ -63,6 +80,17 @@ static void mkv_scan_restore_cb(uint32_t id, const uint8_t *data, uint16_t len, 
 {
     mkv_restore_ctx_t *rc = (mkv_restore_ctx_t *)user;
 
+    /* 墓碑 (data==NULL / len==0) = 该 id 已从存储删除。
+       mkv_scan 已按 id 去重, 每个已删除的 id 只会走到这里一次。 */
+#if PARAM_MKV_RESTORE_TOMB
+    if (!data || len == 0) {
+        (void)rc->sink->restore(rc->sink->ctx, id, NULL, 0);  /* 重置为默认值 */
+        return;
+    }
+#else
+    if (!data || len == 0) return;   /* 不转发: 省一次回调, 见开关说明 */
+#endif
+
     /* 单条被拒不中断扫描: 计数后由 load_all 以 >0 让框架回退逐条 load。
        PARAM_ERR_NOT_FOUND (旧固件遗留的未注册 ID) 属正常情形, 不计入 ——
        否则参数表一旦瘦身, 每次开机都会退化为全量逐条扫描。 */
@@ -78,7 +106,11 @@ static int mkv_storage_load_all(void *ctx, const param_restore_sink_t *sink)
 
     mkv_restore_ctx_t rc = { .sink = sink, .rejected = 0 };
     int ret = mkv_scan(&c->kv, mkv_scan_restore_cb, &rc);
-    if (ret != 0) return ret;  /* -1 参数/内部错误; 1 扫描不完整 */
+    /* mkv_scan 已按 id 去重 (只推最新值, 历史版本不再进 sink), 且大 value
+       也能完整取出; >0 表示批量未完成 (索引表/值缓冲申请不到内存或索引装
+       不下), 此时可能已回调了部分记录 —— 逐条 load 兜底按条目真实容量重读,
+       以权威值覆盖, 重复提交无副作用。 */
+    if (ret != 0) return ret;  /* -1 参数/内部错误; 1 批量未完成, 需兜底 */
 
     /* 有记录未被接受 (容量不符/数据损坏) → 返回 >0 让 param_load_all 回退
        逐条 load: 那条路径按条目真实容量读, 能区分"不存在"与"读失败",
@@ -86,18 +118,29 @@ static int mkv_storage_load_all(void *ctx, const param_restore_sink_t *sink)
     return rc.rejected ? 1 : 0;
 }
 
+/** @brief mkv 返回码 → 后端返回码
+ *
+ *  MKV_ERR_MAP_FULL 与 PARAM_ERR_OUT_OF_RANGE 同值 (-2): 在适配层就折成
+ *  PARAM_ERR_FLASH_FAIL, 免得绕过框架直探后端返回码的调用方把它读成"值超
+ *  范围"。框架侧 (param_status_from_backend) 本来也会折成同一个码, 这里
+ *  只是把口径统一在适配层。 */
+static int mkv_status(int ret)
+{
+    return (ret == MKV_ERR_MAP_FULL) ? PARAM_ERR_FLASH_FAIL : ret;
+}
+
 static int mkv_storage_save(void *ctx, uint32_t id, const uint8_t *data, uint16_t len)
 {
     mkv_storage_ctx_t *c = (mkv_storage_ctx_t *)ctx;
     if (!c || !c->used || !data || len == 0) return -1;
-    return mkv_set(&c->kv, id, data, len);
+    return mkv_status(mkv_set(&c->kv, id, data, len));
 }
 
 static int mkv_storage_delete(void *ctx, uint32_t id)
 {
     mkv_storage_ctx_t *c = (mkv_storage_ctx_t *)ctx;
     if (!c || !c->used) return -1;
-    return mkv_del(&c->kv, id);
+    return mkv_status(mkv_del(&c->kv, id));
 }
 
 static int mkv_storage_erase_all(void *ctx)
