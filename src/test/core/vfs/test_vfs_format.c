@@ -31,7 +31,7 @@ static int fmt_mount_ok(vfs_mount_t *mp)     { (void)mp; return 0; }
 static int fmt_mount_fail(vfs_mount_t *mp)   { (void)mp; return -EIO; }
 static int fmt_unmount(vfs_mount_t *mp)      { (void)mp; return 0; }
 
-static int fmt_open(vfs_file_t *f, const char *rel, int flags)
+static int fmt_open(vfs_obj_t *f, const char *rel, int flags)
 {
     (void)rel; (void)flags;
     f->priv = NULL; /* 不需要真实句柄 */
@@ -48,7 +48,7 @@ static int fmt_format(const vfs_bdev_t *bdev)
 /* 支持 format 的常规后端（mount 成功） */
 static const vfs_fs_ops_t fmt_ops = {
     .name = "fmt",
-    .caps = VFS_CAP_READ | VFS_CAP_WRITE | VFS_CAP_FORMAT,
+    .caps = VFS_CAP_FORMAT,
     .mount = fmt_mount_ok,
     .unmount = fmt_unmount,
     .format = fmt_format,
@@ -58,7 +58,7 @@ static const vfs_fs_ops_t fmt_ops = {
 /* 支持 format 但 mount 失败（模拟 SD 乱数据挂载失败） */
 static const vfs_fs_ops_t fmt_fail_ops = {
     .name = "fmt_fail",
-    .caps = VFS_CAP_READ | VFS_CAP_WRITE | VFS_CAP_FORMAT,
+    .caps = VFS_CAP_FORMAT,
     .mount = fmt_mount_fail,
     .unmount = fmt_unmount,
     .format = fmt_format,
@@ -68,7 +68,7 @@ static const vfs_fs_ops_t fmt_fail_ops = {
 /* 不支持 format（无 VFS_CAP_FORMAT、无 format 回调） */
 static const vfs_fs_ops_t no_fmt_ops = {
     .name = "no_fmt",
-    .caps = VFS_CAP_READ | VFS_CAP_WRITE,
+    .caps = 0,
     .mount = fmt_mount_ok,
     .unmount = fmt_unmount,
     .open = fmt_open,

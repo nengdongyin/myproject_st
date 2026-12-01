@@ -215,19 +215,19 @@ static int lfs_vfs_mount(vfs_mount_t *mp)
     if (!bdev || bdev->blk_size == 0 || bdev->blk_count == 0)
         return -EINVAL;
     /* 几何合法性：read ≤ prog ≤ block；cache 为 read/prog 整数倍且 ≥ prog；
-     * lookahead 为 8 的倍数；每文件 cache 为 prog 整数倍；block 为 prog 整数倍 */
+     * lookahead 为 8 的倍数；block 为 prog 整数倍；
+     * **每文件 cache 必须恰好等于 cache_size**（littlefs 的硬性要求，
+     * 给大了纯浪费、给小了会静默越界，故用相等判据而不是"≥ prog_size"） */
     if (VFS_LFS_READ_SIZE == 0 || VFS_LFS_PROG_SIZE < VFS_LFS_READ_SIZE ||
         (VFS_LFS_PROG_SIZE % VFS_LFS_READ_SIZE) != 0 ||
         VFS_LFS_CACHE_SIZE < VFS_LFS_PROG_SIZE ||
         (VFS_LFS_CACHE_SIZE % VFS_LFS_READ_SIZE) != 0 ||
         (VFS_LFS_CACHE_SIZE % VFS_LFS_PROG_SIZE) != 0 ||
         (VFS_LFS_LOOKAHEAD % 8) != 0 ||
-        VFS_LFS_FILE_CACHE < VFS_LFS_PROG_SIZE ||
-        (VFS_LFS_FILE_CACHE % VFS_LFS_PROG_SIZE) != 0 ||
+        VFS_LFS_FILE_CACHE != VFS_LFS_CACHE_SIZE ||
         VFS_LFS_PROG_SIZE > bdev->blk_size ||
         (bdev->blk_size % VFS_LFS_PROG_SIZE) != 0)
         return -EINVAL;
-
     /* 懒建后端池锁（mount 单线程，首次挂载创建，后续挂载点复用） */
     if (!g_lfs_pool_lock)
         g_lfs_pool_lock = sys_mutex_create();
@@ -331,7 +331,7 @@ int vfs_littlefs_format(vfs_mount_t *mp)
  *          lfs_file_opencfg 并绑定每文件 cache。
  * @return 0 成功；-ENODEV 挂载上下文缺失，-ENFILE 句柄池满，< 0 lfs 错误码
  */
-static int lfs_vfs_open(vfs_file_t *f, const char *rel, int flags)
+static int lfs_vfs_open(vfs_obj_t *f, const char *rel, int flags)
 {
     lfs_mnt_t *m = (lfs_mnt_t *)f->mp->fs_ctx;
     if (!m)
@@ -358,12 +358,9 @@ static int lfs_vfs_open(vfs_file_t *f, const char *rel, int flags)
     if (!s)
         return -ENFILE;
 
-    /* core 用**空串**表示"挂载点根" (见 vfs.h 的 rel 契约); littlefs 的根要写成
-       "/"。翻译一次的好处: 打开根目录本身会得到 LFS_ERR_ISDIR → -EISDIR,
-       比把空串丢给 littlefs 拿到 -ENOENT 好排查。 */
-    const char *path = (rel[0] == '\0') ? "/" : rel;
-
-    int rc = lfs_file_opencfg(&m->lfs, &s->file, path, of, &s->cfg);
+    /* core 已把挂载点根翻译成 "/"（见 vfs.h 的 rel 契约），littlefs 原生就认，
+       直接传即可：打开根目录本身会得 LFS_ERR_ISDIR → -EISDIR。 */
+    int rc = lfs_file_opencfg(&m->lfs, &s->file, rel, of, &s->cfg);
     if (rc < 0)
     {
         lfs_slot_free(s);
@@ -374,7 +371,7 @@ static int lfs_vfs_open(vfs_file_t *f, const char *rel, int flags)
 }
 
 /** @brief 读取 littlefs 文件：返回实际字节数，< 0 负 errno */
-static int32_t lfs_vfs_read(vfs_file_t *f, void *buf, size_t n)
+static int32_t lfs_vfs_read(vfs_obj_t *f, void *buf, size_t n)
 {
     lfs_file_slot_t *s = (lfs_file_slot_t *)f->priv;
     lfs_mnt_t *m = (lfs_mnt_t *)f->mp->fs_ctx;
@@ -385,7 +382,7 @@ static int32_t lfs_vfs_read(vfs_file_t *f, void *buf, size_t n)
 }
 
 /** @brief 写入 littlefs 文件：返回实际字节数，< 0 负 errno */
-static int32_t lfs_vfs_write(vfs_file_t *f, const void *buf, size_t n)
+static int32_t lfs_vfs_write(vfs_obj_t *f, const void *buf, size_t n)
 {
     lfs_file_slot_t *s = (lfs_file_slot_t *)f->priv;
     lfs_mnt_t *m = (lfs_mnt_t *)f->mp->fs_ctx;
@@ -396,7 +393,7 @@ static int32_t lfs_vfs_write(vfs_file_t *f, const void *buf, size_t n)
 }
 
 /** @brief 移动 littlefs 文件偏移：映射 whence 后返回新绝对偏移 */
-static int32_t lfs_vfs_lseek(vfs_file_t *f, int32_t off, int whence)
+static int32_t lfs_vfs_lseek(vfs_obj_t *f, int32_t off, int whence)
 {
     lfs_file_slot_t *s = (lfs_file_slot_t *)f->priv;
     lfs_mnt_t *m = (lfs_mnt_t *)f->mp->fs_ctx;
@@ -418,7 +415,7 @@ static int32_t lfs_vfs_lseek(vfs_file_t *f, int32_t off, int whence)
 }
 
 /** @brief 返回 littlefs 文件当前偏移 */
-static int32_t lfs_vfs_tell(vfs_file_t *f)
+static int32_t lfs_vfs_tell(vfs_obj_t *f)
 {
     lfs_file_slot_t *s = (lfs_file_slot_t *)f->priv;
     lfs_mnt_t *m = (lfs_mnt_t *)f->mp->fs_ctx;
@@ -429,7 +426,7 @@ static int32_t lfs_vfs_tell(vfs_file_t *f)
 }
 
 /** @brief 同步 littlefs 文件缓存到介质 */
-static int lfs_vfs_sync(vfs_file_t *f)
+static int lfs_vfs_sync(vfs_obj_t *f)
 {
     lfs_file_slot_t *s = (lfs_file_slot_t *)f->priv;
     lfs_mnt_t *m = (lfs_mnt_t *)f->mp->fs_ctx;
@@ -439,7 +436,7 @@ static int lfs_vfs_sync(vfs_file_t *f)
 }
 
 /** @brief 截断/扩展 littlefs 文件到 len 字节 */
-static int lfs_vfs_truncate(vfs_file_t *f, int32_t len)
+static int lfs_vfs_truncate(vfs_obj_t *f, int32_t len)
 {
     lfs_file_slot_t *s = (lfs_file_slot_t *)f->priv;
     lfs_mnt_t *m = (lfs_mnt_t *)f->mp->fs_ctx;
@@ -449,7 +446,7 @@ static int lfs_vfs_truncate(vfs_file_t *f, int32_t len)
 }
 
 /** @brief 关闭 littlefs 文件：lfs_file_close 后释放句柄槽 */
-static int lfs_vfs_close(vfs_file_t *f)
+static int lfs_vfs_close(vfs_obj_t *f)
 {
     lfs_file_slot_t *s = (lfs_file_slot_t *)f->priv;
     lfs_mnt_t *m = (lfs_mnt_t *)f->mp->fs_ctx;
@@ -524,7 +521,7 @@ static int lfs_vfs_statvfs(vfs_mount_t *mp, vfs_statvfs_t *st)
 
 #if VFS_ENABLE_DIR
 /** @brief 打开 littlefs 目录：分配目录槽并 lfs_dir_open */
-static int lfs_vfs_opendir(vfs_dir_t *d, const char *rel)
+static int lfs_vfs_opendir(vfs_obj_t *d, const char *rel)
 {
     lfs_mnt_t *m = (lfs_mnt_t *)d->mp->fs_ctx;
     if (!m)
@@ -545,12 +542,9 @@ static int lfs_vfs_opendir(vfs_dir_t *d, const char *rel)
     if (slot < 0)
         return -ENFILE;
 
-    /* 根目录必须翻成 "/": core 传空串表示挂载点根, 而 lfs_dir_open 不接受空串
-       —— 这正是 `ls /lfs` 曾经打不开的原因 (目录只认 "/", 文件两种都收)。 */
-    const char *path = (rel[0] == '\0') ? "/" : rel;
-
-    /* 目录 I/O 不持后端池锁（避免跨卷瓶颈） */
-    int rc = lfs_dir_open(&m->lfs, &g_lfs_dirs[slot].dir, path);
+    /* core 已把挂载点根规范化成 "/"（见 vfs.h 的 rel 契约），lfs_dir_open 原生认，
+       直接传即可（曾经这里需自己把空串翻成 "/"）。 */
+    int rc = lfs_dir_open(&m->lfs, &g_lfs_dirs[slot].dir, rel);
     if (rc < 0)
     {
         sys_mutex_lock(g_lfs_pool_lock);
@@ -563,7 +557,7 @@ static int lfs_vfs_opendir(vfs_dir_t *d, const char *rel)
 }
 
 /** @brief 读取下一个 littlefs 目录项：1 有项，0 结束，< 0 负 errno */
-static int lfs_vfs_readdir(vfs_dir_t *d, vfs_dirent_t *ent)
+static int lfs_vfs_readdir(vfs_obj_t *d, vfs_dirent_t *ent)
 {
     lfs_dir_slot_t *s = (lfs_dir_slot_t *)d->priv;
     lfs_mnt_t *m = (lfs_mnt_t *)d->mp->fs_ctx;
@@ -586,7 +580,7 @@ static int lfs_vfs_readdir(vfs_dir_t *d, vfs_dirent_t *ent)
 }
 
 /** @brief 关闭 littlefs 目录：lfs_dir_close 后释放目录槽 */
-static int lfs_vfs_closedir(vfs_dir_t *d)
+static int lfs_vfs_closedir(vfs_obj_t *d)
 {
     lfs_dir_slot_t *s = (lfs_dir_slot_t *)d->priv;
     lfs_mnt_t *m = (lfs_mnt_t *)d->mp->fs_ctx;
@@ -609,9 +603,7 @@ static int lfs_vfs_closedir(vfs_dir_t *d)
 
 const vfs_fs_ops_t vfs_littlefs_ops = {
     .name = "littlefs",
-    .caps = VFS_CAP_READ | VFS_CAP_WRITE | VFS_CAP_APPEND | VFS_CAP_SEEK |
-            VFS_CAP_TRUNCATE | VFS_CAP_DIR | VFS_CAP_RENAME | VFS_CAP_MKDIR |
-            VFS_CAP_STATVFS | VFS_CAP_FORMAT,
+    .caps = VFS_CAP_APPEND | VFS_CAP_TRUNCATE | VFS_CAP_FORMAT,
     .mount = lfs_vfs_mount,
     .unmount = lfs_vfs_unmount,
     .format = vfs_littlefs_format_bdev,

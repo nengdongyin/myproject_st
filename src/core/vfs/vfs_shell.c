@@ -397,7 +397,7 @@ static void vfs_sh_cat_flush(char *line, size_t *len)
  * @note 三种形态都封顶 VFS_SH_CAT_MAX: 命令在协议接收线程里同步跑, 出口是
  *       逐字节 uart_poll_out, 放开上限等于让交互与协议停摆几分钟 (见文件头
  *       "输出必须封顶")。要看大文件的别处, 用窗口。
- * @note 需要后端的 lseek (VFS_CAP_SEEK): 长度靠 SEEK_END 取, 窗口靠
+ * @note 需要后端的 lseek (即 fs_ops->lseek 非 NULL): 长度靠 SEEK_END 取, 窗口靠
  *       SEEK_SET 定位。现有三个后端 (littlefs / fatfs / rawflash) 都提供;
  *       将来的纯流式后端没有它, 本命令会直接报 ENOTSUP 而不是给出错的内容。
  *

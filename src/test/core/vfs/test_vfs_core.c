@@ -42,7 +42,7 @@ static void h_free(mock_handle_t *h) { if (h) h->used = 0; }
 static int mock_mount(vfs_mount_t *mp)   { (void)mp; g_mount_calls++;   return 0; }
 static int mock_unmount(vfs_mount_t *mp) { (void)mp; g_unmount_calls++; return 0; }
 
-static int mock_open(vfs_file_t *f, const char *rel, int flags)
+static int mock_open(vfs_obj_t *f, const char *rel, int flags)
 {
     mock_handle_t *h = h_alloc();
     if (!h)
@@ -55,7 +55,7 @@ static int mock_open(vfs_file_t *f, const char *rel, int flags)
     return 0;
 }
 
-static int32_t mock_read(vfs_file_t *f, void *buf, size_t n)
+static int32_t mock_read(vfs_obj_t *f, void *buf, size_t n)
 {
     mock_handle_t *h = (mock_handle_t *)f->priv;
     if (!h)
@@ -68,7 +68,7 @@ static int32_t mock_read(vfs_file_t *f, void *buf, size_t n)
     return (int32_t)n;
 }
 
-static int32_t mock_write(vfs_file_t *f, const void *buf, size_t n)
+static int32_t mock_write(vfs_obj_t *f, const void *buf, size_t n)
 {
     mock_handle_t *h = (mock_handle_t *)f->priv;
     if (!h)
@@ -85,7 +85,7 @@ static int32_t mock_write(vfs_file_t *f, const void *buf, size_t n)
     return (int32_t)n;
 }
 
-static int32_t mock_lseek(vfs_file_t *f, int32_t off, int whence)
+static int32_t mock_lseek(vfs_obj_t *f, int32_t off, int whence)
 {
     mock_handle_t *h = (mock_handle_t *)f->priv;
     if (!h)
@@ -103,13 +103,13 @@ static int32_t mock_lseek(vfs_file_t *f, int32_t off, int whence)
     return np;
 }
 
-static int32_t mock_tell(vfs_file_t *f)
+static int32_t mock_tell(vfs_obj_t *f)
 {
     mock_handle_t *h = (mock_handle_t *)f->priv;
     return h ? (int32_t)h->cursor : -EBADF;
 }
 
-static int mock_close(vfs_file_t *f)
+static int mock_close(vfs_obj_t *f)
 {
     h_free((mock_handle_t *)f->priv);
     f->priv = NULL;
@@ -124,6 +124,37 @@ static int mock_stat(vfs_mount_t *mp, const char *rel, vfs_stat_t *st)
     return 0;
 }
 
+#if VFS_ENABLE_DIR
+/* 目录 mock：只吐一个固定条目，够验证「文件与目录共用句柄池」的分派 */
+static int g_dir_cursor;
+
+static int mock_opendir(vfs_obj_t *d, const char *rel)
+{
+    (void)rel;
+    g_dir_cursor = 0;
+    d->priv = &g_dir_cursor;
+    return 0;
+}
+
+static int mock_readdir(vfs_obj_t *d, vfs_dirent_t *ent)
+{
+    (void)d;
+    if (g_dir_cursor > 0)
+        return 0;
+    g_dir_cursor++;
+    memset(ent, 0, sizeof(*ent));
+    ent->type = VFS_TYPE_FILE;
+    strcpy(ent->name, "entry");
+    return 1;
+}
+
+static int mock_closedir(vfs_obj_t *d)
+{
+    d->priv = NULL;
+    return 0;
+}
+#endif /* VFS_ENABLE_DIR */
+
 static int mock_unlink(vfs_mount_t *mp, const char *rel)
 {
     (void)mp; (void)rel;
@@ -132,7 +163,20 @@ static int mock_unlink(vfs_mount_t *mp, const char *rel)
     return 0;
 }
 
-static int mock_truncate(vfs_file_t *f, int32_t len)
+static char g_last_from[64];
+static int  g_rename_calls;
+
+static int mock_rename(vfs_mount_t *mp, const char *from, const char *to)
+{
+    (void)mp;
+    (void)to;
+    strncpy(g_last_from, from, sizeof(g_last_from) - 1);
+    g_last_from[sizeof(g_last_from) - 1] = '\0';
+    g_rename_calls++;
+    return 0;
+}
+
+static int mock_truncate(vfs_obj_t *f, int32_t len)
 {
     mock_handle_t *h = (mock_handle_t *)f->priv;
     if (!h)
@@ -150,7 +194,7 @@ static int mock_truncate(vfs_file_t *f, int32_t len)
 /* 故意不含 VFS_CAP_APPEND，用于验证 caps 前置校验 */
 static const vfs_fs_ops_t mock_ops = {
     .name = "mock",
-    .caps = VFS_CAP_READ | VFS_CAP_WRITE | VFS_CAP_SEEK | VFS_CAP_TRUNCATE,
+    .caps = VFS_CAP_TRUNCATE,
     .mount = mock_mount,
     .unmount = mock_unmount,
     .open = mock_open,
@@ -162,12 +206,20 @@ static const vfs_fs_ops_t mock_ops = {
     .truncate = mock_truncate,
     .stat = mock_stat,
     .unlink = mock_unlink,
+#if VFS_ENABLE_RENAME
+    .rename = mock_rename,
+#endif
+#if VFS_ENABLE_DIR
+    .opendir = mock_opendir,
+    .readdir = mock_readdir,
+    .closedir = mock_closedir,
+#endif
 };
 
 /* 不含 truncate 能力/回调，用于验证 vfs_truncate 的 caps 前置校验 */
 static const vfs_fs_ops_t mock_ops_no_trunc = {
     .name = "mock_no_trunc",
-    .caps = VFS_CAP_READ | VFS_CAP_WRITE | VFS_CAP_SEEK,
+    .caps = 0,
     .mount = mock_mount,
     .unmount = mock_unmount,
     .open = mock_open,
@@ -191,6 +243,8 @@ static void core_setup(void)
     g_last_rel[0] = '\0';
     memset(g_handles, 0, sizeof(g_handles));
     g_mount_calls = g_unmount_calls = g_unlink_calls = 0;
+    g_rename_calls = 0;
+    g_last_from[0] = '\0';
 
     vfs_deinit();          /* 清空核心状态（幂等安全） */
     TEST_ASSERT_EQUAL_INT(0, vfs_init());
@@ -255,6 +309,81 @@ static void test_longest_prefix_resolve(void)
     TEST_ASSERT_EQUAL_STRING("x", g_last_rel); /* 后端收到的是去前缀相对路径 */
     vfs_close(fd);
 }
+
+/* 路径规范化：'//'、'.'、'..' 在解析前折叠，后端只会看到规范相对路径 */
+static void test_path_normalized_before_dispatch(void)
+{
+    vfs_fd_t fd = vfs_open("/mnt//./x", VFS_O_RDONLY);
+    TEST_ASSERT_TRUE(fd >= 0);
+    TEST_ASSERT_EQUAL_STRING("x", g_last_rel);
+    vfs_close(fd);
+
+    fd = vfs_open("/mnt/sub/../x", VFS_O_RDONLY);
+    TEST_ASSERT_TRUE(fd >= 0);
+    TEST_ASSERT_EQUAL_STRING("x", g_last_rel);
+    vfs_close(fd);
+
+    /* 尾部 '/' 与挂载点根本身：stat 应报目录 */
+    vfs_stat_t st;
+    TEST_ASSERT_EQUAL_INT(0, vfs_stat("/mnt/", &st));
+    TEST_ASSERT_EQUAL_UINT8(VFS_TYPE_DIR, st.type);
+}
+
+/* '..' 不越过挂载点根，也不会跨挂载点 */
+static void test_dotdot_cannot_escape_mount(void)
+{
+    /* /mnt/../ro/x 规范化成 /ro/x，命中 /ro（只读）→ 写意图被 -EROFS 拦下 */
+    TEST_ASSERT_EQUAL_INT(-EROFS, vfs_open("/mnt/../ro/x", VFS_O_WRONLY));
+
+    /* 根处的 '..' 被吃掉："/../mnt/x" 等价于 "/mnt/x"，不会逃出根 */
+    vfs_fd_t fd = vfs_open("/../mnt/x", VFS_O_RDONLY);
+    TEST_ASSERT_TRUE(fd >= 0);
+    TEST_ASSERT_EQUAL_STRING("x", g_last_rel);
+    vfs_close(fd);
+}
+
+#if VFS_ENABLE_DIR
+/* 文件与目录共用一个句柄池：同一套 fd 空间、各按 kind 派发 */
+static void test_dir_and_file_share_handle_pool(void)
+{
+    vfs_fd_t dfd = vfs_opendir("/mnt");
+    TEST_ASSERT_TRUE(dfd >= 0);
+
+    vfs_fd_t ffd = vfs_open("/mnt/f", VFS_O_RDONLY);
+    TEST_ASSERT_TRUE(ffd >= 0);
+    TEST_ASSERT_TRUE(dfd != ffd);
+
+    vfs_dirent_t ent;
+    TEST_ASSERT_EQUAL_INT(1, vfs_readdir(dfd, &ent));
+    TEST_ASSERT_EQUAL_STRING("entry", ent.name);
+
+    /* 种类不匹配视为非法 fd */
+    TEST_ASSERT_EQUAL_INT(-EBADF, vfs_readdir(ffd, &ent));
+    TEST_ASSERT_EQUAL_INT(-EBADF, (int)vfs_read(dfd, (void *)"x", 1));
+
+    TEST_ASSERT_EQUAL_INT(0, vfs_closedir(dfd));
+    TEST_ASSERT_EQUAL_INT(0, vfs_close(ffd));
+}
+
+/* 合并池后仍按种类各自限额：目录占满不影响文件打开 */
+static void test_per_kind_quota_kept(void)
+{
+    vfs_fd_t dirs[VFS_MAX_OPEN_DIRS];
+    for (int i = 0; i < VFS_MAX_OPEN_DIRS; i++)
+    {
+        dirs[i] = vfs_opendir("/mnt");
+        TEST_ASSERT_TRUE(dirs[i] >= 0);
+    }
+    TEST_ASSERT_EQUAL_INT(-ENFILE, vfs_opendir("/mnt")); /* 目录额度已满 */
+
+    vfs_fd_t fd = vfs_open("/mnt/f", VFS_O_RDONLY); /* 文件额度独立 */
+    TEST_ASSERT_TRUE(fd >= 0);
+    vfs_close(fd);
+
+    for (int i = 0; i < VFS_MAX_OPEN_DIRS; i++)
+        vfs_closedir(dirs[i]);
+}
+#endif /* VFS_ENABLE_DIR */
 
 /* ================================================================
  *  Case: 前置校验（RO 挂载 / caps / 非法标志）
@@ -375,6 +504,84 @@ static void test_unlink_root_rejected(void)
 }
 
 /* ================================================================
+ *  Case: 打开态节点（vfs_is_open / unlink + rename 的 -EBUSY）
+ * ================================================================ */
+
+#if VFS_ENABLE_OPEN_GUARD
+static void test_is_open_tracks_handles(void)
+{
+    TEST_ASSERT_EQUAL_INT(0, vfs_is_open("/mnt/f"));
+    TEST_ASSERT_EQUAL_INT(0, vfs_is_open("/nomnt/f")); /* 未挂载：谈不上打开着 */
+    TEST_ASSERT_EQUAL_INT(0, vfs_is_open("f"));        /* 非绝对路径 */
+
+    vfs_fd_t fd = vfs_open("/mnt/f", VFS_O_RDONLY);
+    TEST_ASSERT_TRUE(fd >= 0);
+    TEST_ASSERT_EQUAL_INT(1, vfs_is_open("/mnt/f"));
+    TEST_ASSERT_EQUAL_INT(1, vfs_is_open("/mnt/./f")); /* 规范化后是同一路径 */
+
+    vfs_fd_t fd2 = vfs_open("/mnt/f", VFS_O_RDONLY); /* 同路径再开一次：refs=2 */
+    TEST_ASSERT_TRUE(fd2 >= 0);
+    TEST_ASSERT_EQUAL_INT(1, vfs_is_open("/mnt/f"));
+
+    vfs_close(fd);
+    TEST_ASSERT_EQUAL_INT(1, vfs_is_open("/mnt/f")); /* 还剩一个句柄 */
+    vfs_close(fd2);
+    TEST_ASSERT_EQUAL_INT(0, vfs_is_open("/mnt/f")); /* 节点已回收 */
+}
+
+static void test_unlink_open_file_returns_ebusy(void)
+{
+    vfs_fd_t fd = vfs_open("/mnt/f", VFS_O_RDONLY);
+    TEST_ASSERT_TRUE(fd >= 0);
+    TEST_ASSERT_EQUAL_INT(-EBUSY, vfs_unlink("/mnt/f"));
+    TEST_ASSERT_EQUAL_INT(0, g_unlink_calls); /* 后端根本没被调用 */
+    vfs_close(fd);
+
+    TEST_ASSERT_EQUAL_INT(0, vfs_unlink("/mnt/f")); /* 关掉后可删 */
+    TEST_ASSERT_EQUAL_INT(1, g_unlink_calls);
+}
+#endif /* VFS_ENABLE_OPEN_GUARD */
+
+#if VFS_ENABLE_OPEN_GUARD && VFS_ENABLE_RENAME
+static void test_rename_open_file_returns_ebusy(void){
+    vfs_fd_t fd = vfs_open("/mnt/f", VFS_O_RDONLY);
+    TEST_ASSERT_TRUE(fd >= 0);
+    TEST_ASSERT_EQUAL_INT(-EBUSY, vfs_rename("/mnt/f", "/mnt/g"));
+    TEST_ASSERT_EQUAL_INT(0, g_rename_calls);
+    vfs_close(fd);
+
+    TEST_ASSERT_EQUAL_INT(0, vfs_rename("/mnt/f", "/mnt/g"));
+    TEST_ASSERT_EQUAL_INT(1, g_rename_calls);
+    TEST_ASSERT_EQUAL_STRING("f", g_last_from);
+
+    /* 目标被打开时同样拒绝 */
+    vfs_fd_t g = vfs_open("/mnt/g", VFS_O_RDONLY);
+    TEST_ASSERT_TRUE(g >= 0);
+    TEST_ASSERT_EQUAL_INT(-EBUSY, vfs_rename("/mnt/h", "/mnt/g"));
+    vfs_close(g);
+}
+#endif /* VFS_ENABLE_RENAME */
+
+#if VFS_ENABLE_FILE_LOCK
+/* 写冲突检测（非默认配置，仅 VFS_ENABLE_FILE_LOCK=1 时编译） */
+static void test_write_conflict_returns_ebusy(void)
+{
+    vfs_fd_t w1 = vfs_open("/mnt/f", VFS_O_RDWR);
+    TEST_ASSERT_TRUE(w1 >= 0);
+    TEST_ASSERT_EQUAL_INT(-EBUSY, vfs_open("/mnt/f", VFS_O_WRONLY));
+
+    vfs_fd_t r = vfs_open("/mnt/f", VFS_O_RDONLY); /* 只读不受写者影响 */
+    TEST_ASSERT_TRUE(r >= 0);
+    vfs_close(r);
+
+    vfs_close(w1);
+    vfs_fd_t w2 = vfs_open("/mnt/f", VFS_O_RDWR); /* 写者关掉后可再写开 */
+    TEST_ASSERT_TRUE(w2 >= 0);
+    vfs_close(w2);
+}
+#endif /* VFS_ENABLE_FILE_LOCK */
+
+/* ================================================================
  *  Case: vfs_truncate
  * ================================================================ */
 
@@ -463,6 +670,12 @@ int vfs_core_run_all_tests(void)
     RUN_TEST(test_open_unmounted_returns_enoent);
     RUN_TEST(test_prefix_boundary_not_matched);
     RUN_TEST(test_longest_prefix_resolve);
+    RUN_TEST(test_path_normalized_before_dispatch);
+    RUN_TEST(test_dotdot_cannot_escape_mount);
+#if VFS_ENABLE_DIR
+    RUN_TEST(test_dir_and_file_share_handle_pool);
+    RUN_TEST(test_per_kind_quota_kept);
+#endif
 
     RUN_TEST(test_readonly_mount_rejects_write);
     RUN_TEST(test_append_cap_unsupported);
@@ -479,6 +692,18 @@ int vfs_core_run_all_tests(void)
     RUN_TEST(test_stat_file_reports_size);
     RUN_TEST(test_unlink_file);
     RUN_TEST(test_unlink_root_rejected);
+
+#if VFS_ENABLE_OPEN_GUARD
+    RUN_TEST(test_is_open_tracks_handles);
+    RUN_TEST(test_unlink_open_file_returns_ebusy);
+#if VFS_ENABLE_RENAME
+    RUN_TEST(test_rename_open_file_returns_ebusy);
+#endif
+#endif /* VFS_ENABLE_OPEN_GUARD */
+
+#if VFS_ENABLE_FILE_LOCK
+    RUN_TEST(test_write_conflict_returns_ebusy);
+#endif
 
     RUN_TEST(test_truncate_shrinks_file);
     RUN_TEST(test_truncate_requires_write_intent);

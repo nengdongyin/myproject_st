@@ -9,7 +9,9 @@
  *    新增一个后端 .c + 注册一行，核心零改动。
  *  - **挂载点命名空间**：路径 → 挂载点（最长前缀）→ 后端实例。分区归属由
  *    挂载绑定决定，不在打开时解析路径。
- *  - **句柄池**：静态池，零堆。
+ *  - **路径规范化**：core 解析前折叠 '//'、消 '.' 与 '..'（不越过根）、去尾部
+ *    '/'，后端只见规范化后的相对路径（挂载点根统一为 "/"）。
+ *  - **句柄池**：静态池，零堆。文件与目录共用一张句柄池，按种类各自限额。
  *
  * @section errno_contract 返回码约定
  * 所有以 int 返回的 API：>= 0 成功（读/写返回字节数），< 0 为负 errno：
@@ -20,7 +22,7 @@
  *  - @c -EINVAL  参数非法
  *  - @c -EIO     硬件 I/O 错误
  *  - @c -EROFS   写只读挂载点
- *  - @c -EBUSY   同文件独占锁冲突
+ *  - @c -EBUSY 同文件写冲突（VFS_ENABLE_FILE_LOCK），或路径正被打开（unlink/rename）
  *  - @c -EEXIST  O_EXCL 且文件已存在
  *  - @c -EBADF   对已关闭/非法句柄操作
  *
@@ -136,50 +138,39 @@ extern "C"
 #define VFS_MNT_AUTOFORMAT (1u << 1) /**< 挂载失败（分区未格式化/损坏）时自动格式化后重试挂载（破坏性，由 backend 实现，如 littlefs） */
 
 /* ================================================================
- *  后端能力位（caps）：core 据此在调用前拦截不支持的操作
+ *  后端能力位（caps）
+ *
+ *  只保留**无法用回调指针 NULL 表达**的三项——它们都是"打开那一刻的语义
+ *  降级"，core 必须在调用 backend 之前就拦下，不能等回调返回：
+ *    - APPEND / TRUNCATE：出现在 open 的 flags 里；
+ *    - FORMAT：vfs_format 需要"后端不支持格式化"和"后端 mount 失败"两种
+ *      情况可区分。
+ *  其余能力（read/write/seek/dir/rename/mkdir/statvfs）一律以**回调是否为
+ *  NULL** 为准，core 分派前查指针即返回 -ENOTSUP，不再维护第二份真相。
  * ================================================================ */
-/** @brief 支持读操作（read） */
-#define VFS_CAP_READ     (1u << 0)
-/** @brief 支持写操作（write） */
-#define VFS_CAP_WRITE    (1u << 1)
 /** @brief 支持追加写（VFS_O_APPEND） */
-#define VFS_CAP_APPEND   (1u << 2)
-/** @brief 支持定位（lseek） */
-#define VFS_CAP_SEEK     (1u << 3)
-/** @brief 支持截断（truncate） */
-#define VFS_CAP_TRUNCATE (1u << 4)
-/** @brief 支持目录操作（opendir/readdir/closedir） */
-#define VFS_CAP_DIR      (1u << 5)
-/** @brief 支持重命名（rename） */
-#define VFS_CAP_RENAME   (1u << 6)
-/** @brief 支持创建目录（mkdir） */
-#define VFS_CAP_MKDIR    (1u << 7)
-/** @brief 支持卷容量查询（statvfs） */
-#define VFS_CAP_STATVFS  (1u << 8)
+#define VFS_CAP_APPEND   (1u << 0)
+/** @brief 支持截断（VFS_O_TRUNC / vfs_truncate） */
+#define VFS_CAP_TRUNCATE (1u << 1)
 /** @brief 支持格式化（vfs_format） */
-#define VFS_CAP_FORMAT   (1u << 9)
+#define VFS_CAP_FORMAT   (1u << 2)
 
     /* ---- 前向声明 ---- */
     struct vfs_mount;
     struct vfs_fs_ops;
 
     /**
-     * @brief 文件会话对象（core 持有，传给 backend）
+     * @brief 会话对象（core 持有，传给 backend）—— 文件与目录**共用**一个类型
      *
-     * backend 在 open 时填充 priv 指向自己的文件句柄。
+     * backend 在 open/opendir 时填充 priv 指向自己的私有句柄；文件/目录的区分
+     * 由 core 的句柄种类给出（core 只把对应回调派给对应种类），会话对象本身
+     * 不需要知道自己是哪种——所以不再有 vfs_file_t / vfs_dir_t 两个同构类型。
      */
-    typedef struct vfs_file
+    typedef struct vfs_obj
     {
         struct vfs_mount *mp; /**< 所属挂载点 */
-        void *priv;           /**< backend 私有文件句柄 */
-    } vfs_file_t;
-
-    /** @brief 目录会话对象（结构同 vfs_file_t） */
-    typedef struct vfs_dir
-    {
-        struct vfs_mount *mp;
-        void *priv;
-    } vfs_dir_t;
+        void *priv;           /**< backend 私有句柄（文件或目录） */
+    } vfs_obj_t;
 
     /**
      * @brief 挂载点（backend 可见：读 fs_data / fs_ctx / storage_dev / flags）
@@ -205,25 +196,26 @@ extern "C"
     /**
      * @brief 文件系统后端虚函数表（唯一扩展点）
      *
-     * 必需回调：mount/unmount（若文件系统需要初始化）、open/read/write/lseek/close。
+     * 必需回调：open/read/write/lseek/close、stat/unlink（文件系统级）。
      * 可选回调：置 NULL 表示不支持，core 分派前返回 -ENOTSUP。
-     * 所有回调的路径参数 rel 均为**挂载点内的相对路径**（不含挂载前缀）。
      *
-     * @attention **rel == ""（空串）表示"挂载点根"，不是 "/"。**
-     *            这与 POSIX 直觉相反，但全工程一致：core 的 stat/unlink/mkdir
-     *            都用 `rel[0] == '\0'` 判定"路径就是挂载点本身"。
-     *            后端必须自己把空串翻成所属文件系统认的根写法：
-     *              - littlefs：目录 API 只认 "/"（文件 API 两种都收）→ 后端翻译；
-     *              - FatFs   ：盘符前缀本身就代表根，空串直接用前缀；
-     *              - rawflash：扁平命名空间，空串即根，非空即文件名。
-     *            可能从 core 收到空串的入口：**open / opendir / rename**
-     *            （stat / unlink / mkdir 的"路径就是挂载点本身"情况已由 core 拦掉，
-     *            不会下发到后端）。
+     * @section rel_contract rel 参数契约
+     * 所有回调的路径参数 rel 均为**已规范化的挂载点内相对路径**（core 负责
+     * 折叠 '//'、消 '.' 与 '..'、去尾部 '/'，再剪掉挂载前缀）：
+     *   - 普通路径：不带前导 '/'，如 "dir/file.bin"；
+     *   - **挂载点根本身：恰好是字符串 "/"**（POSIX 直觉，无需再翻译）。
+     * 后端直接把 rel 拼到自己的命名空间即可：
+     *   - littlefs：原生就认 "/"，rel 直接传；
+     *   - FatFs   ：盘符前缀本身就是根，rel=="/" 时只给前缀；
+     *   - rawflash：扁平命名空间，rel=="/" 即卷根（仅 opendir 接受）。
+     * 可能收到 "/" 的入口：**open / opendir / rename**
+     * （stat / unlink / mkdir 的"路径就是挂载点本身"情况已由 core 拦掉，
+     * 不会下发到后端）。
      */
     typedef struct vfs_fs_ops
     {
         const char *name; /**< 文件系统名（诊断用） */
-        uint32_t caps;    /**< VFS_CAP_* 位集合 */
+        uint32_t caps;    /**< VFS_CAP_* 位集合（仅 APPEND/TRUNCATE/FORMAT） */
 
         /* ---- 文件系统生命周期 ---- */
         int (*mount)(vfs_mount_t *mp);   /**< 读 mp->fs_data、建 mp->fs_ctx；可 NULL */
@@ -240,38 +232,38 @@ extern "C"
         /**
          * @brief 打开/创建挂载点内的相对路径文件
          * @param f     会话对象，成功时须填充 f->priv 指向后端私有句柄
-         * @param rel   挂载点内相对路径（不含挂载前缀）
+         * @param rel   挂载点内相对路径（见文件头的 rel 契约）
          * @param flags VFS_O_* 组合（core 已做 caps/RO 前置校验）
          * @return 0 成功；< 0 负 errno（-ENOENT/-EROFS/-ENOSPC 等）
          */
-        int (*open)(vfs_file_t *f, const char *rel, int flags);
+        int (*open)(vfs_obj_t *f, const char *rel, int flags);
         /**
          * @brief 从当前文件偏移读取数据
          * @return 实际读取字节数（0 表示 EOF）；< 0 负 errno
          */
-        int32_t (*read)(vfs_file_t *f, void *buf, size_t n);
+        int32_t (*read)(vfs_obj_t *f, void *buf, size_t n);
         /**
          * @brief 从当前文件偏移写入数据
          * @return 实际写入字节数；< 0 负 errno（-ENOSPC 空间不足）
          */
-        int32_t (*write)(vfs_file_t *f, const void *buf, size_t n);
+        int32_t (*write)(vfs_obj_t *f, const void *buf, size_t n);
         /**
          * @brief 移动文件偏移
          * @param off    目标偏移（相对 whence）
          * @param whence VFS_SEEK_SET/CUR/END
          * @return 新的绝对偏移；< 0 负 errno
          */
-        int32_t (*lseek)(vfs_file_t *f, int32_t off, int whence);
+        int32_t (*lseek)(vfs_obj_t *f, int32_t off, int whence);
         /**
          * @brief 关闭文件，释放 f->priv 指向的后端私有句柄
          * @return 0 成功；< 0 负 errno
          */
-        int (*close)(vfs_file_t *f);
+        int (*close)(vfs_obj_t *f);
 
         /* ---- 文件操作（可选） ---- */
-        int32_t (*tell)(vfs_file_t *f);          /**< 返回当前偏移；< 0 负 errno */
-        int (*sync)(vfs_file_t *f);              /**< 刷缓存；无缓存后端可直接返回 0 */
-        int (*truncate)(vfs_file_t *f, int32_t len);/**< 截断/扩展到 len；< 0 负 errno */
+        int32_t (*tell)(vfs_obj_t *f);          /**< 返回当前偏移；< 0 负 errno */
+        int (*sync)(vfs_obj_t *f);              /**< 刷缓存；无缓存后端可直接返回 0 */
+        int (*truncate)(vfs_obj_t *f, int32_t len);/**< 截断/扩展到 len；< 0 负 errno */
 
         /* ---- 文件系统级（stat/unlink 必需） ---- */
         /**
@@ -292,22 +284,22 @@ extern "C"
         int (*mkdir)(vfs_mount_t *mp, const char *rel);                  /**< 创建目录；< 0 负 errno */
         int (*statvfs)(vfs_mount_t *mp, vfs_statvfs_t *st);              /**< 卷容量统计；< 0 负 errno */
 
-        /* ---- 目录（可选，需 VFS_CAP_DIR） ---- */
+        /* ---- 目录（可选，回调为 NULL 即不支持） ---- */
         /**
-         * @brief 打开目录，成功时填充 d->priv
+         * @brief 打开目录，成功时填充 d->priv（rel 见文件头的 rel 契约）
          * @return 0 成功；< 0 负 errno
          */
-        int (*opendir)(vfs_dir_t *d, const char *rel);
+        int (*opendir)(vfs_obj_t *d, const char *rel);
         /**
          * @brief 读取下一个目录项
          * @return 1 有项；0 结束；< 0 负 errno
          */
-        int (*readdir)(vfs_dir_t *d, vfs_dirent_t *ent);
+        int (*readdir)(vfs_obj_t *d, vfs_dirent_t *ent);
         /**
          * @brief 关闭目录，释放 d->priv
          * @return 0 成功；< 0 负 errno
          */
-        int (*closedir)(vfs_dir_t *d);
+        int (*closedir)(vfs_obj_t *d);
     } vfs_fs_ops_t;
 
     /**
@@ -416,18 +408,19 @@ extern "C"
 
     /**
      * @brief 打开/创建文件
-     * @details 流程：最长前缀解析挂载点 → 校验访问模式与 O_TRUNC 合法性 →
+     * @details 流程：路径规范化 + 最长前缀解析挂载点 → 校验访问模式与 O_TRUNC 合法性 →
      *          只读挂载点写意图拦截(-EROFS) → caps 前置校验(-ENOTSUP) →
-     *          分配文件句柄槽 → （可选）登记同文件独占锁 → 加挂载点锁并调用
-     *          后端 open。成功后返回由句柄池下标编码的 vfs_fd_t。
+     *          登记打开态节点(refs++，写意图记 writers) → 分配文件句柄槽 →
+     *          加挂载点锁并调用后端 open。成功后返回由句柄池下标编码的 vfs_fd_t。
+     *          （VFS_ENABLE_OPEN_GUARD 置 0 时“登记节点”一步不存在）
      * @param path  绝对路径（含挂载前缀），如 "/app/foo.bin"
      * @param flags VFS_O_* 组合
      * @retval >= 0 文件描述符
      * @retval -EINVAL 非法访问模式 / O_RDONLY|O_TRUNC
      * @retval -EROFS  只读挂载点上的写意图
      * @retval -ENOTSUP 后端不支持 APPEND/TRUNC
-     * @retval -ENFILE 文件句柄池耗尽
-     * @retval -EBUSY  同文件独占锁冲突（VFS_ENABLE_FILE_LOCK）
+     * @retval -ENFILE 文件句柄池或打开态节点表耗尽
+     * @retval -EBUSY  同文件写冲突（仅 VFS_ENABLE_FILE_LOCK；同一路径已有写意图实例）
      */
     vfs_fd_t vfs_open(const char *path, int flags);
 
@@ -511,9 +504,22 @@ extern "C"
     /**
      * @brief 删除文件
      * @param path 绝对路径（不能为挂载点根）
-     * @return 0 成功；< 0 负 errno（-EROFS/-ENOTSUP/-EINVAL 等）
+     * @return 0 成功；< 0 负 errno（-EROFS/-ENOTSUP/-EBUSY/-EINVAL 等）
+     * @note **打不开的路径不允许删**：若还有打开句柄（含只读）则返回 -EBUSY，
+     *       否则各后端行为不一（littlefs 允许、rawflash 直接擦分区）。
+     *       该保护由 VFS_ENABLE_OPEN_GUARD 提供；置 0 时此检查不存在。
      */
     int vfs_unlink(const char *path);
+
+    /**
+     * @brief 查询某个路径当前是否被打开（诊断/测试用）
+     * @details 以 (挂载点, 规范化相对路径) 为键查打开态节点表，与打开方式无关
+     *          （只读打开也算打开）。仅跟踪**文件**句柄，目录句柄不登记。
+     * @param path 绝对路径（含挂载前缀；允许 //、.、..、尾斜杠）
+     * @return 1 有打开实例；0 没有（含路径非法/未挂载）；
+     *         VFS_ENABLE_OPEN_GUARD=0 时恒为 0
+     */
+    int vfs_is_open(const char *path);
 
     /**
      * @brief 创建目录（后端不支持则 -ENOTSUP）
@@ -527,7 +533,7 @@ extern "C"
      * @brief 重命名文件/目录
      * @param from 源绝对路径（不能为 NULL）
      * @param to   目标绝对路径（不能为 NULL，须与 from 在同一挂载点）
-     * @return 0 成功；< 0 负 errno（跨挂载点 -EINVAL）
+     * @return 0 成功；< 0 负 errno（跨挂载点 -EINVAL，源/目标被打开 -EBUSY）
      */
     int vfs_rename(const char *from, const char *to);
 #endif

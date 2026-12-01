@@ -164,7 +164,7 @@ static int raw_unmount(vfs_mount_t *mp)
  *          未注册文件名直接 -ENOENT；只读条目被写 → -EROFS。
  * @return 0 成功；-ENOENT/-EROFS/-EBUSY/-ENFILE，其余负 errno
  */
-static int raw_open(vfs_file_t *f, const char *rel, int flags)
+static int raw_open(vfs_obj_t *f, const char *rel, int flags)
 {
     const vfs_rawflash_vol_t *vol = (const vfs_rawflash_vol_t *)f->mp->fs_data;
     const vfs_rawflash_entry_t *e = raw_entry_find(vol, rel);
@@ -205,21 +205,21 @@ static int raw_open(vfs_file_t *f, const char *rel, int flags)
 }
 
 /** @brief 读取（委托核心，只读不越界） */
-static int32_t raw_read(vfs_file_t *f, void *buf, size_t n)
+static int32_t raw_read(vfs_obj_t *f, void *buf, size_t n)
 {
     raw_slot_t *s = (raw_slot_t *)f->priv;
     return s ? rawflash_read(&s->ctx, buf, n) : -EBADF;
 }
 
 /** @brief 写入（委托核心，顺序追加/整区重写） */
-static int32_t raw_write(vfs_file_t *f, const void *buf, size_t n)
+static int32_t raw_write(vfs_obj_t *f, const void *buf, size_t n)
 {
     raw_slot_t *s = (raw_slot_t *)f->priv;
     return s ? rawflash_write(&s->ctx, buf, n) : -EBADF;
 }
 
 /** @brief 移动读游标（委托核心；写模式返回 -ENOTSUP） */
-static int32_t raw_lseek(vfs_file_t *f, int32_t off, int whence)
+static int32_t raw_lseek(vfs_obj_t *f, int32_t off, int whence)
 {
     raw_slot_t *s = (raw_slot_t *)f->priv;
     if (!s)
@@ -234,14 +234,14 @@ static int32_t raw_lseek(vfs_file_t *f, int32_t off, int whence)
 }
 
 /** @brief 返回当前游标位置 */
-static int32_t raw_tell(vfs_file_t *f)
+static int32_t raw_tell(vfs_obj_t *f)
 {
     raw_slot_t *s = (raw_slot_t *)f->priv;
     return s ? rawflash_tell(&s->ctx) : -EBADF;
 }
 
 /** @brief 刷缓存：直接写 flash，无缓存，恒返回 0 */
-static int raw_sync(vfs_file_t *f)
+static int raw_sync(vfs_obj_t *f)
 {
     (void)f;
     return 0;
@@ -251,7 +251,7 @@ static int raw_sync(vfs_file_t *f)
  * @brief 截断：仅支持截断到 0（= 擦除整个分区并进入写模式）
  * @return 0 成功；-EBADF 句柄无效，-ENOTSUP len 非 0，< 0 底层擦除失败
  */
-static int raw_truncate(vfs_file_t *f, int32_t len)
+static int raw_truncate(vfs_obj_t *f, int32_t len)
 {
     raw_slot_t *s = (raw_slot_t *)f->priv;
     if (!s)
@@ -266,7 +266,7 @@ static int raw_truncate(vfs_file_t *f, int32_t len)
  * @details 写意图"close 才落 footer"，close 之前数据虽已写 flash 但不可见。
  * @return 0 成功；写模式 footer 写入失败返回负 errno
  */
-static int raw_close(vfs_file_t *f)
+static int raw_close(vfs_obj_t *f)
 {
     raw_slot_t *s = (raw_slot_t *)f->priv;
     if (!s)
@@ -313,10 +313,10 @@ static int raw_unlink(vfs_mount_t *mp, const char *rel)
  * @brief 打开目录：仅支持卷根目录（扁平命名空间）
  * @return 0 成功；-ENOTSUP 非根目录，-ENFILE 目录池满
  */
-static int raw_opendir(vfs_dir_t *d, const char *rel)
+static int raw_opendir(vfs_obj_t *d, const char *rel)
 {
-    /* 仅支持卷根目录（rawflash 为扁平命名空间） */
-    if (rel[0] != '\0')
+    /* 仅支持卷根目录（rawflash 为扁平命名空间）；core 把卷根规范化成 "/" */
+    if (!(rel[0] == '/' && rel[1] == '\0'))
         return -ENOTSUP;
 
     sys_mutex_lock(g_raw_pool_lock);
@@ -340,7 +340,7 @@ static int raw_opendir(vfs_dir_t *d, const char *rel)
  * @brief 读取下一个静态注册条目
  * @return 1 有项；0 结束；-EBADF 句柄无效
  */
-static int raw_readdir(vfs_dir_t *d, vfs_dirent_t *ent)
+static int raw_readdir(vfs_obj_t *d, vfs_dirent_t *ent)
 {
     raw_dir_t *it = (raw_dir_t *)d->priv;
     if (!it || !it->vol)
@@ -360,7 +360,7 @@ static int raw_readdir(vfs_dir_t *d, vfs_dirent_t *ent)
 }
 
 /** @brief 关闭目录：清零目录句柄槽并置 d->priv = NULL */
-static int raw_closedir(vfs_dir_t *d)
+static int raw_closedir(vfs_obj_t *d)
 {
     raw_dir_t *it = (raw_dir_t *)d->priv;
     if (it)
@@ -380,7 +380,7 @@ static int raw_closedir(vfs_dir_t *d)
 
 const vfs_fs_ops_t vfs_rawflash_ops = {
     .name = "rawflash",
-    .caps = VFS_CAP_READ | VFS_CAP_WRITE | VFS_CAP_TRUNCATE | VFS_CAP_SEEK | VFS_CAP_DIR
+    .caps = VFS_CAP_TRUNCATE
 #if VFS_RAWFLASH_ENABLE_APPEND
             | VFS_CAP_APPEND
 #endif

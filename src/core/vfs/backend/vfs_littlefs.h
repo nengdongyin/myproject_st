@@ -49,9 +49,17 @@ extern "C"
 #ifndef VFS_LFS_BLOCK_CYCLES
 #define VFS_LFS_BLOCK_CYCLES  512
 #endif
-/** @brief 每文件 cache 缓冲（须 ≥ prog_size） */
+/**
+ * @brief 每文件 cache 缓冲字节数（零堆用的静态缓冲）
+ *
+ * **必须等于 VFS_LFS_CACHE_SIZE**：littlefs 规定 lfs_file_config.buffer
+ * "Must be cache_size"，文件数据通路（lfs_bd_prog / lfs_bd_flush /
+ * lfs_ctz_find）就是把 file->cache 当 cache_size 大小的窗口用。
+ * 给小了会静默越界写相邻静态量，且刷盘时又从越界处读回 —— 文件内容反而正确，
+ * 只有"别人"的内存被踩，故极难发现。
+ */
 #ifndef VFS_LFS_FILE_CACHE
-#define VFS_LFS_FILE_CACHE    VFS_LFS_PROG_SIZE
+#define VFS_LFS_FILE_CACHE    VFS_LFS_CACHE_SIZE
 #endif
 
     /** @brief littlefs 后端虚函数表 */

@@ -8,7 +8,7 @@
  * 视为空（不读到半截脏数据）。
  *
  * @section dependency 依赖边界
- * 本核心**不依赖 VFS 核心逻辑**：不使用 vfs_file_t / vfs_mount_t / 句柄池 /
+ * 本核心**不依赖 VFS 核心逻辑**：不使用 vfs_obj_t / vfs_mount_t / 句柄池 /
  * 挂载点。但它依赖"块设备抽象层"（@ref vfs_bdev_t 及其块/字节访问，见
  * vfs_bdev.h，进而引入 storage_drv.h）——二者均为纯数据结构、不含 VFS 核心符号。
  * 因此本核心既能被 VFS 的 rawflash 后端薄适配，也可在**接受该块设备抽象层**的

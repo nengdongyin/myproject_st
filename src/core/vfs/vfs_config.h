@@ -35,6 +35,17 @@
 #define VFS_MAX_OPEN_DIRS     8
 #endif
 
+/**
+ * @brief 最大打开态节点数（节点 = 一条被打开的挂载点内相对路径）
+ *
+ * 节点表给 unlink/rename 提供“路径正被打开”判定，也给写冲突检测做记账。
+ * 默认取 VFS_MAX_OPEN_FILES：同时被打开的**不同路径**不可能多于打开句柄数。
+ * 每节点开销 ≈ 8 + VFS_PATH_MAX 字节（键就是路径字符串），全关需 VFS_ENABLE_OPEN_GUARD=0。
+ */
+#ifndef VFS_MAX_NODES
+#define VFS_MAX_NODES         VFS_MAX_OPEN_FILES
+#endif
+
 /** @brief 最大块设备（分区切片）注册数 */
 #ifndef VFS_MAX_BDEVS
 #define VFS_MAX_BDEVS         8
@@ -79,9 +90,27 @@
 #define VFS_ENABLE_STATVFS        1
 #endif
 
-/** @brief 同文件独占锁（跨任务写冲突检测） */
+/** @brief 同文件写冲突检测（同一路径不允许两个写意图实例） */
 #ifndef VFS_ENABLE_FILE_LOCK
 #define VFS_ENABLE_FILE_LOCK      0
+#endif
+
+/**
+ * @brief 打开态记账（节点表）
+ *
+ * 置 1：每个被打开的文件路径登记一个节点（引用计数），因此
+ *   - unlink / rename 命中“正被打开”的路径会返回 -EBUSY；
+ *   - 对外提供 vfs_is_open()；
+ *   - VFS_ENABLE_FILE_LOCK 的写冲突检测也落在节点上。
+ * 置 0：不分配节点表（省 VFS_MAX_NODES × (8 + VFS_PATH_MAX) 字节），
+ *       但 unlink/rename 不再有打开态保护，vfs_is_open() 恒为 0。
+ */
+#ifndef VFS_ENABLE_OPEN_GUARD
+#define VFS_ENABLE_OPEN_GUARD     1
+#endif
+
+#if VFS_ENABLE_FILE_LOCK && !VFS_ENABLE_OPEN_GUARD
+#error "VFS_ENABLE_FILE_LOCK 依赖 VFS_ENABLE_OPEN_GUARD（写冲突记账落在节点表上）"
 #endif
 
 /** @brief stdio 适配层（_open_r / _sys_open 等） */

@@ -151,7 +151,9 @@ static sys_mutex_t *g_fat_pool_lock;
 /** @brief 拼装 FatFs 绝对路径：盘符前缀 + "/" + 挂载点内相对路径 */
 static void fat_path(const fat_mnt_t *m, const char *rel, char *out, size_t n)
 {
-    if (rel[0] == '\0')
+    /* rel 由 core 规范化：挂载点根本身恰好是 "/"（见 vfs.h 的 rel 契约），
+       此时只需盘符前缀（"0:" 本身就代表该盘根目录）。 */
+    if (rel[0] == '/' && rel[1] == '\0')
         snprintf(out, n, "%s", m->prefix);
     else
         snprintf(out, n, "%s/%s", m->prefix, rel);
@@ -342,7 +344,7 @@ static fat_file_t *fat_file_alloc(void)
  *          否则按 OPEN_ALWAYS/OPEN_APPEND 处理。
  * @return 0 成功；-ENODEV 挂载上下文缺失，-ENFILE 句柄池满，-ENOENT/-EEXIST/-EIO
  */
-static int fat_vfs_open(vfs_file_t *f, const char *rel, int flags)
+static int fat_vfs_open(vfs_obj_t *f, const char *rel, int flags)
 {
     fat_mnt_t *m = (fat_mnt_t *)f->mp->fs_ctx;
     if (!m)
@@ -391,7 +393,7 @@ static int fat_vfs_open(vfs_file_t *f, const char *rel, int flags)
 }
 
 /** @brief 读取 FatFs 文件：返回实际字节数，< 0 负 errno */
-static int32_t fat_vfs_read(vfs_file_t *f, void *buf, size_t n)
+static int32_t fat_vfs_read(vfs_obj_t *f, void *buf, size_t n)
 {
     fat_file_t *s = (fat_file_t *)f->priv;
     if (!s)
@@ -402,7 +404,7 @@ static int32_t fat_vfs_read(vfs_file_t *f, void *buf, size_t n)
 }
 
 /** @brief 写入 FatFs 文件：写不满视为 -ENOSPC，< 0 负 errno */
-static int32_t fat_vfs_write(vfs_file_t *f, const void *buf, size_t n)
+static int32_t fat_vfs_write(vfs_obj_t *f, const void *buf, size_t n)
 {
     fat_file_t *s = (fat_file_t *)f->priv;
     if (!s)
@@ -415,7 +417,7 @@ static int32_t fat_vfs_write(vfs_file_t *f, const void *buf, size_t n)
 }
 
 /** @brief 移动 FatFs 文件偏移：按 whence 求 base 后 f_lseek */
-static int32_t fat_vfs_lseek(vfs_file_t *f, int32_t off, int whence)
+static int32_t fat_vfs_lseek(vfs_obj_t *f, int32_t off, int whence)
 {
     fat_file_t *s = (fat_file_t *)f->priv;
     if (!s)
@@ -440,21 +442,21 @@ static int32_t fat_vfs_lseek(vfs_file_t *f, int32_t off, int whence)
 }
 
 /** @brief 返回 FatFs 文件当前读写指针 */
-static int32_t fat_vfs_tell(vfs_file_t *f)
+static int32_t fat_vfs_tell(vfs_obj_t *f)
 {
     fat_file_t *s = (fat_file_t *)f->priv;
     return s ? (int32_t)f_tell(&s->fil) : -EBADF;
 }
 
 /** @brief 同步 FatFs 文件（f_sync 落盘） */
-static int fat_vfs_sync(vfs_file_t *f)
+static int fat_vfs_sync(vfs_obj_t *f)
 {
     fat_file_t *s = (fat_file_t *)f->priv;
     return s ? ((f_sync(&s->fil) == FR_OK) ? 0 : -EIO) : -EBADF;
 }
 
 /** @brief 截断 FatFs 文件：先 lseek 到 len 再 f_truncate */
-static int fat_vfs_truncate(vfs_file_t *f, int32_t len)
+static int fat_vfs_truncate(vfs_obj_t *f, int32_t len)
 {
     fat_file_t *s = (fat_file_t *)f->priv;
     if (!s)
@@ -466,7 +468,7 @@ static int fat_vfs_truncate(vfs_file_t *f, int32_t len)
 }
 
 /** @brief 关闭 FatFs 文件：f_close 后释放文件槽 */
-static int fat_vfs_close(vfs_file_t *f)
+static int fat_vfs_close(vfs_obj_t *f)
 {
     fat_file_t *s = (fat_file_t *)f->priv;
     if (!s)
@@ -554,7 +556,7 @@ static int fat_vfs_statvfs(vfs_mount_t *mp, vfs_statvfs_t *st)
 
 #if VFS_ENABLE_DIR
 /** @brief 打开 FatFs 目录：分配目录槽并 f_opendir */
-static int fat_vfs_opendir(vfs_dir_t *d, const char *rel)
+static int fat_vfs_opendir(vfs_obj_t *d, const char *rel)
 {
     fat_mnt_t *m = (fat_mnt_t *)d->mp->fs_ctx;
     if (!m)
@@ -591,7 +593,7 @@ static int fat_vfs_opendir(vfs_dir_t *d, const char *rel)
 }
 
 /** @brief 读取下一个 FatFs 目录项：1 有项，0 结束，< 0 负 errno */
-static int fat_vfs_readdir(vfs_dir_t *d, vfs_dirent_t *ent)
+static int fat_vfs_readdir(vfs_obj_t *d, vfs_dirent_t *ent)
 {
     fat_dir_t *s = (fat_dir_t *)d->priv;
     if (!s)
@@ -612,7 +614,7 @@ static int fat_vfs_readdir(vfs_dir_t *d, vfs_dirent_t *ent)
 }
 
 /** @brief 关闭 FatFs 目录：f_closedir 后释放目录槽 */
-static int fat_vfs_closedir(vfs_dir_t *d)
+static int fat_vfs_closedir(vfs_obj_t *d)
 {
     fat_dir_t *s = (fat_dir_t *)d->priv;
     if (!s)
@@ -632,9 +634,7 @@ static int fat_vfs_closedir(vfs_dir_t *d)
 
 const vfs_fs_ops_t vfs_fatfs_ops = {
     .name = "fatfs",
-    .caps = VFS_CAP_READ | VFS_CAP_WRITE | VFS_CAP_APPEND | VFS_CAP_SEEK |
-            VFS_CAP_TRUNCATE | VFS_CAP_DIR | VFS_CAP_RENAME | VFS_CAP_MKDIR |
-            VFS_CAP_STATVFS | VFS_CAP_FORMAT,
+    .caps = VFS_CAP_APPEND | VFS_CAP_TRUNCATE | VFS_CAP_FORMAT,
     .mount = fat_vfs_mount,
     .unmount = fat_vfs_unmount,
     .format = vfs_fatfs_format_bdev,
