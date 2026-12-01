@@ -45,33 +45,38 @@ static int fmt_format(const vfs_bdev_t *bdev)
     return 0;
 }
 
+/* 三个卷共享同一份对象级表 —— 分层后 fops 可复用的直接例证 */
+static const vfs_file_ops_t fmt_file_ops = {
+    .open = fmt_open,
+};
+
 /* 支持 format 的常规后端（mount 成功） */
 static const vfs_fs_ops_t fmt_ops = {
     .name = "fmt",
     .caps = VFS_CAP_FORMAT,
+    .fops = &fmt_file_ops,
     .mount = fmt_mount_ok,
     .unmount = fmt_unmount,
     .format = fmt_format,
-    .open = fmt_open,
 };
 
 /* 支持 format 但 mount 失败（模拟 SD 乱数据挂载失败） */
 static const vfs_fs_ops_t fmt_fail_ops = {
     .name = "fmt_fail",
     .caps = VFS_CAP_FORMAT,
+    .fops = &fmt_file_ops,
     .mount = fmt_mount_fail,
     .unmount = fmt_unmount,
     .format = fmt_format,
-    .open = fmt_open,
 };
 
 /* 不支持 format（无 VFS_CAP_FORMAT、无 format 回调） */
 static const vfs_fs_ops_t no_fmt_ops = {
     .name = "no_fmt",
     .caps = 0,
+    .fops = &fmt_file_ops,
     .mount = fmt_mount_ok,
     .unmount = fmt_unmount,
-    .open = fmt_open,
 };
 
 /* ================================================================

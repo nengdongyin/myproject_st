@@ -284,7 +284,7 @@ int vfs_fatfs_format_bdev(const vfs_bdev_t *bdev)
     /* 防御：该 bdev 已挂到某个 fat_mnt_t 上则拒绝。直接（绕过 vfs_format）格式化
      * 一个已挂载卷，会擦掉介质而 FatFs[vol]->fs_type 仍非 0，后续 f_open 走
      * mount_volume 因 fs_type!=0 跳过重新探测，用旧上下文读新 BPB → 行为未定义。
-     * vfs_format 路径下 mount_point_find 已保证未挂载，此检查不会误触。 */
+     * vfs_format 路径下已先行校验 mp->fs == NULL（未挂载），此检查不会误触。 */
     for (int i = 0; i < VFS_MAX_MOUNTS; i++)
         if (g_fat_mnts[i].used && g_fat_disk[g_fat_mnts[i].pdrv] == bdev)
             return -EBUSY;
@@ -632,12 +632,7 @@ static int fat_vfs_closedir(vfs_obj_t *d)
  *  虚函数表
  * ================================================================ */
 
-const vfs_fs_ops_t vfs_fatfs_ops = {
-    .name = "fatfs",
-    .caps = VFS_CAP_APPEND | VFS_CAP_TRUNCATE | VFS_CAP_FORMAT,
-    .mount = fat_vfs_mount,
-    .unmount = fat_vfs_unmount,
-    .format = vfs_fatfs_format_bdev,
+static const vfs_file_ops_t fat_file_ops = {
     .open = fat_vfs_open,
     .read = fat_vfs_read,
     .write = fat_vfs_write,
@@ -646,20 +641,25 @@ const vfs_fs_ops_t vfs_fatfs_ops = {
     .tell = fat_vfs_tell,
     .sync = fat_vfs_sync,
     .truncate = fat_vfs_truncate,
+#if VFS_ENABLE_DIR
+    .opendir = fat_vfs_opendir,
+    .readdir = fat_vfs_readdir,
+    .closedir = fat_vfs_closedir,
+#endif
+};
+
+const vfs_fs_ops_t vfs_fatfs_ops = {
+    .name = "fatfs",
+    .caps = VFS_CAP_APPEND | VFS_CAP_TRUNCATE | VFS_CAP_FORMAT,
+    .fops = &fat_file_ops,
+    .mount = fat_vfs_mount,
+    .unmount = fat_vfs_unmount,
+    .format = vfs_fatfs_format_bdev,
     .stat = fat_vfs_stat,
     .unlink = fat_vfs_unlink,
     .rename = fat_vfs_rename,
     .mkdir = fat_vfs_mkdir,
     .statvfs = fat_vfs_statvfs,
-#if VFS_ENABLE_DIR
-    .opendir = fat_vfs_opendir,
-    .readdir = fat_vfs_readdir,
-    .closedir = fat_vfs_closedir,
-#else
-    .opendir = NULL,
-    .readdir = NULL,
-    .closedir = NULL,
-#endif
 };
 
 #endif /* VFS_ENABLE_FATFS */

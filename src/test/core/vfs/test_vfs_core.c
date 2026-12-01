@@ -191,12 +191,8 @@ static int mock_truncate(vfs_obj_t *f, int32_t len)
     return 0;
 }
 
-/* 故意不含 VFS_CAP_APPEND，用于验证 caps 前置校验 */
-static const vfs_fs_ops_t mock_ops = {
-    .name = "mock",
-    .caps = VFS_CAP_TRUNCATE,
-    .mount = mock_mount,
-    .unmount = mock_unmount,
+/* 对象级表：故意不含 VFS_CAP_APPEND（caps 在卷级表上），用于验证 caps 前置校验 */
+static const vfs_file_ops_t mock_file_ops = {
     .open = mock_open,
     .read = mock_read,
     .write = mock_write,
@@ -204,11 +200,6 @@ static const vfs_fs_ops_t mock_ops = {
     .close = mock_close,
     .tell = mock_tell,
     .truncate = mock_truncate,
-    .stat = mock_stat,
-    .unlink = mock_unlink,
-#if VFS_ENABLE_RENAME
-    .rename = mock_rename,
-#endif
 #if VFS_ENABLE_DIR
     .opendir = mock_opendir,
     .readdir = mock_readdir,
@@ -216,18 +207,35 @@ static const vfs_fs_ops_t mock_ops = {
 #endif
 };
 
-/* 不含 truncate 能力/回调，用于验证 vfs_truncate 的 caps 前置校验 */
-static const vfs_fs_ops_t mock_ops_no_trunc = {
-    .name = "mock_no_trunc",
-    .caps = 0,
+static const vfs_fs_ops_t mock_ops = {
+    .name = "mock",
+    .caps = VFS_CAP_TRUNCATE,
+    .fops = &mock_file_ops,
     .mount = mock_mount,
     .unmount = mock_unmount,
+    .stat = mock_stat,
+    .unlink = mock_unlink,
+#if VFS_ENABLE_RENAME
+    .rename = mock_rename,
+#endif
+};
+
+/* 不含 truncate 能力/回调，用于验证 vfs_truncate 的 caps 前置校验 */
+static const vfs_file_ops_t mock_file_ops_no_trunc = {
     .open = mock_open,
     .read = mock_read,
     .write = mock_write,
     .lseek = mock_lseek,
     .close = mock_close,
     .tell = mock_tell,
+};
+
+static const vfs_fs_ops_t mock_ops_no_trunc = {
+    .name = "mock_no_trunc",
+    .caps = 0,
+    .fops = &mock_file_ops_no_trunc,
+    .mount = mock_mount,
+    .unmount = mock_unmount,
     .stat = mock_stat,
     .unlink = mock_unlink,
 };

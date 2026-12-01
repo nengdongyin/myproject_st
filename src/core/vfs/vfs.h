@@ -7,6 +7,9 @@
  *  - **RTOS 无关**：仅依赖项目 port 层（system_malloc / sys_mutex），不绑定任何 RTOS。
  *  - **开闭原则**：核心只认 @ref vfs_fs_ops_t 虚函数表。新增文件系统 =
  *    新增一个后端 .c + 注册一行，核心零改动。
+ *  - **两级虚函数表**：@ref vfs_fs_ops_t 只管卷（mount/unmount/stat/unlink/...），
+ *    针对已打开对象的操作在 @ref vfs_file_ops_t 里、由 @c fops 指向 —— 后端可以
+ *    按编译开关换一张 fops，也可以在多个卷/后端间共享一张（见两表各自的注释）。
  *  - **挂载点命名空间**：路径 → 挂载点（最长前缀）→ 后端实例。分区归属由
  *    挂载绑定决定，不在打开时解析路径。
  *  - **路径规范化**：core 解析前折叠 '//'、消 '.' 与 '..'（不越过根）、去尾部
@@ -158,6 +161,7 @@ extern "C"
     /* ---- 前向声明 ---- */
     struct vfs_mount;
     struct vfs_fs_ops;
+    struct vfs_file_ops;
 
     /**
      * @brief 会话对象（core 持有，传给 backend）—— 文件与目录**共用**一个类型
@@ -178,11 +182,28 @@ extern "C"
      * @note 两个 void* 字段各司其职、互不重叠：
      *       - @c fs_data 为 [in]：装配层传入的 backend 初始化数据，mount 只读；
      *       - @c fs_ctx  为 [out]：backend 运行时实例，由 mount 填充、unmount 释放。
+     *
+     * @note 槽位有**两种状态**，由 @c fs 是否为 NULL 区分（两者共用同一张挂载点表，
+     *       不再有第二张"挂载配置注册表"）：
+     *       - @c fs != NULL：已挂载。lock 已建立，fs_ctx 由 backend 持有；
+     *       - @c fs == NULL：仅"已配置未挂载"（mount 失败、或 vfs_unmount 之后）。
+     *         此时 fstype / storage_dev / mnt_point 仍然有效，供 vfs_format 按路径
+     *         反查后端；vfs_resolve、vfs_mount_get、vfs_unmount 都会跳过这类槽位。
      */
     typedef struct vfs_mount
     {
-        char mnt_point[VFS_PATH_MAX]; /**< 挂载点，如 "/app" */
-        size_t mnt_len;               /**< 挂载点长度（core 计算） */
+        /** @brief 挂载点字符串，如 "/app"
+         *
+         *  **直接引用装配层 vfs_mount_cfg_t::mnt_point**，不复制。生命周期要求与
+         *  @c fs_data 完全同级：core 保留的是 cfg 里这两个**指针值**，不保留 cfg
+         *  结构体本身 —— 所以
+         *    - 不必让 vfs_mount_cfg_t 结构体长期存活（临时数组/栈上数组也可以），
+         *    - 但 @c mnt_point 指向的**字符串**与 @c fs_data 指向的对象必须覆盖
+         *      整个挂载期（装配层用字符串字面量/静态表即天然满足）。
+         *  core 只按 @c mnt_len 比较前缀，故尾部带 '/' 的写法也能正常工作，
+         *  但 vfs_mount_get 会原样回传该串。 */
+        const char *mnt_point;
+        uint16_t mnt_len;             /**< 挂载点有效长度（core 计算：去掉尾部 '/'） */
         uint8_t fstype;               /**< vfs_fstype_t */
         const struct vfs_fs_ops *fs;  /**< 后端虚函数表（core 填入） */
         const void *fs_data;          /**< [in]  装配层传入的 backend 初始化数据（mount 只读） */
@@ -194,10 +215,18 @@ extern "C"
     } vfs_mount_t;
 
     /**
-     * @brief 文件系统后端虚函数表（唯一扩展点）
+     * @brief **对象级**虚函数表 —— 针对一个已打开对象（文件/目录）的操作
      *
-     * 必需回调：open/read/write/lseek/close、stat/unlink（文件系统级）。
-     * 可选回调：置 NULL 表示不支持，core 分派前返回 -ENOTSUP。
+     * 与 @ref vfs_fs_ops_t（卷级：mount/unmount/stat/unlink/...）分层。分开的理由：
+     *   - **可换**：同一后端可按条件挂不同的 fops（如 littlefs 有/无目录支持时
+     *     给两张表），而不必在表里逐项置 NULL；
+     *   - **可复用**：多个后端能共享同一份 fops（非持久卷 console/pipe/ramfs 的
+     *     open/read/write 骨架相同，只有 mount/stat 不同），core 也因此不需要为
+     *     “没有卷概念的设备”再开一条通路；
+     *   - **语义边界**：本表的方法只认“一个打开的对象”，不认“一个卷”。
+     *
+     * 必需回调：open/read/write/lseek/close。
+     * 可选回调置 NULL → core 分派前返回 -ENOTSUP，后端无需自查。
      *
      * @section rel_contract rel 参数契约
      * 所有回调的路径参数 rel 均为**已规范化的挂载点内相对路径**（core 负责
@@ -212,27 +241,13 @@ extern "C"
      * （stat / unlink / mkdir 的"路径就是挂载点本身"情况已由 core 拦掉，
      * 不会下发到后端）。
      */
-    typedef struct vfs_fs_ops
+    typedef struct vfs_file_ops
     {
-        const char *name; /**< 文件系统名（诊断用） */
-        uint32_t caps;    /**< VFS_CAP_* 位集合（仅 APPEND/TRUNCATE/FORMAT） */
-
-        /* ---- 文件系统生命周期 ---- */
-        int (*mount)(vfs_mount_t *mp);   /**< 读 mp->fs_data、建 mp->fs_ctx；可 NULL */
-        int (*unmount)(vfs_mount_t *mp); /**< 释放 mp->fs_ctx；可 NULL */
-        /**
-         * @brief 格式化挂载点背后的块设备（破坏性，由 vfs_format 调用）
-         * @param bdev 挂载点绑定的分区切片（= mp->storage_dev，不依赖 mount 是否成功）
-         * @return 0 成功；< 0 负 errno
-         * @note 仅对声明 VFS_CAP_FORMAT 的后端有意义；不可格式化（如 rawflash）置 NULL。
-         */
-        int (*format)(const vfs_bdev_t *bdev);
-
         /* ---- 文件操作（open/read/write/lseek/close 必需） ---- */
         /**
          * @brief 打开/创建挂载点内的相对路径文件
          * @param f     会话对象，成功时须填充 f->priv 指向后端私有句柄
-         * @param rel   挂载点内相对路径（见文件头的 rel 契约）
+         * @param rel   挂载点内相对路径（见上方的 rel 契约）
          * @param flags VFS_O_* 组合（core 已做 caps/RO 前置校验）
          * @return 0 成功；< 0 负 errno（-ENOENT/-EROFS/-ENOSPC 等）
          */
@@ -265,6 +280,55 @@ extern "C"
         int (*sync)(vfs_obj_t *f);              /**< 刷缓存；无缓存后端可直接返回 0 */
         int (*truncate)(vfs_obj_t *f, int32_t len);/**< 截断/扩展到 len；< 0 负 errno */
 
+        /* ---- 目录（可选，回调为 NULL 即不支持） ---- */
+        /**
+         * @brief 打开目录，成功时填充 d->priv（rel 见上方的 rel 契约）
+         * @return 0 成功；< 0 负 errno
+         */
+        int (*opendir)(vfs_obj_t *d, const char *rel);
+        /**
+         * @brief 读取下一个目录项
+         * @return 1 有项；0 结束；< 0 负 errno
+         */
+        int (*readdir)(vfs_obj_t *d, vfs_dirent_t *ent);
+        /**
+         * @brief 关闭目录，释放 d->priv
+         * @return 0 成功；< 0 负 errno
+         */
+        int (*closedir)(vfs_obj_t *d);
+    } vfs_file_ops_t;
+
+    /**
+     * @brief **卷级**虚函数表（后端注册的唯一入口）
+     *
+     * 只放“针对一个挂载点”的操作：挂载生命周期、格式化、文件系统级元数据。
+     * 针对“一个打开对象”的操作全部在 @ref vfs_file_ops_t 里，由 @c fops 指向。
+     *
+     * 必需：@c fops（且 @c fops->open 非 NULL）、stat、unlink。
+     * 可选回调置 NULL → core 返回 -ENOTSUP。
+     *
+     * @note @c caps 只承载**无法用回调指针 NULL 表达**的三项能力：
+     *       APPEND / TRUNCATE 出现在 open 的 flags 里，属于“打开那一刻的语义降级”；
+     *       FORMAT 需要区分“后端不支持格式化”与“mount 失败”两种情况。
+     *       其余能力一律以回调是否为 NULL 为准，不维护第二份真相。
+     */
+    typedef struct vfs_fs_ops
+    {
+        const char *name;           /**< 文件系统名（诊断用） */
+        uint32_t caps;              /**< VFS_CAP_* 位集合（APPEND/TRUNCATE/FORMAT） */
+        const vfs_file_ops_t *fops; /**< 对象级虚函数表（必需） */
+
+        /* ---- 挂载生命周期 ---- */
+        int (*mount)(vfs_mount_t *mp);   /**< 读 mp->fs_data、建 mp->fs_ctx；可 NULL */
+        int (*unmount)(vfs_mount_t *mp); /**< 释放 mp->fs_ctx；可 NULL */
+        /**
+         * @brief 格式化挂载点背后的块设备（破坏性，由 vfs_format 调用）
+         * @param bdev 挂载点绑定的分区切片（= mp->storage_dev，不依赖 mount 是否成功）
+         * @return 0 成功；< 0 负 errno
+         * @note 仅对声明 VFS_CAP_FORMAT 的后端有意义；不可格式化（如 rawflash）置 NULL。
+         */
+        int (*format)(const vfs_bdev_t *bdev);
+
         /* ---- 文件系统级（stat/unlink 必需） ---- */
         /**
          * @brief 查询文件/目录状态
@@ -283,23 +347,6 @@ extern "C"
         int (*rename)(vfs_mount_t *mp, const char *from, const char *to); /**< 重命名；< 0 负 errno */
         int (*mkdir)(vfs_mount_t *mp, const char *rel);                  /**< 创建目录；< 0 负 errno */
         int (*statvfs)(vfs_mount_t *mp, vfs_statvfs_t *st);              /**< 卷容量统计；< 0 负 errno */
-
-        /* ---- 目录（可选，回调为 NULL 即不支持） ---- */
-        /**
-         * @brief 打开目录，成功时填充 d->priv（rel 见文件头的 rel 契约）
-         * @return 0 成功；< 0 负 errno
-         */
-        int (*opendir)(vfs_obj_t *d, const char *rel);
-        /**
-         * @brief 读取下一个目录项
-         * @return 1 有项；0 结束；< 0 负 errno
-         */
-        int (*readdir)(vfs_obj_t *d, vfs_dirent_t *ent);
-        /**
-         * @brief 关闭目录，释放 d->priv
-         * @return 0 成功；< 0 负 errno
-         */
-        int (*closedir)(vfs_obj_t *d);
     } vfs_fs_ops_t;
 
     /**
@@ -335,8 +382,9 @@ extern "C"
     /**
      * @brief 注册文件系统类型
      * @param fstype VFS_FSTYPE_*
-     * @param ops    后端虚函数表（须静态常量化）
-     * @return 0 成功，-EINVAL 参数错，-EALREADY 已注册，-ENOSPC 注册表满
+     * @param ops    后端卷级虚函数表（须静态常量化；@c ops->fops 及其 open 回调必需）
+     * @return 0 成功，-EINVAL 参数错（含 @c ops->fops 缺失 / 无 open 回调），
+     *         -EALREADY 已注册，-ENOSPC 注册表满
      */
     int vfs_register(uint8_t fstype, const vfs_fs_ops_t *ops);
 
@@ -370,6 +418,9 @@ extern "C"
      * @brief 动态挂载单个卷
      * @param cfg 挂载配置（不能为 NULL）
      * @return 0 成功；< 0 负 errno
+     * @note **生命周期**：挂载成功后 core 只保存 @c cfg->mnt_point（字符串）与
+     *       @c cfg->fs_data 的指针值，不保留 cfg 结构体本身；这两个指针指向的对象
+     *       必须存活到对应 vfs_unmount / vfs_deinit。传栈上临时字符串会致悬垂指针。
      * @note 未开 VFS_ENABLE_DYNAMIC_MOUNT 时返回 -ENOTSUP（静态表仍可用）
      * @note 并发：本接口与 vfs_unmount 仅限启动/关闭阶段单线程调用；运行期与
      *       文件操作（vfs_open 等）并发不受保护。
@@ -379,7 +430,12 @@ extern "C"
     /**
      * @brief 动态卸载指定挂载点
      * @param mnt_point 挂载点绝对路径，如 "/app"
-     * @return 0 成功；-ENOENT 不存在，-EBUSY 仍有打开句柄，< 0 其他负 errno
+     * @return 0 成功；-ENOENT 不存在（含仅"已配置未挂载"的槽位），-EBUSY 仍有打开句柄，
+     *         < 0 其他负 errno
+     * @note 卸载只把槽位退回"已配置未挂载"态：释放 backend 的 fs_ctx、销毁每挂载点锁，
+     *       但**保留** mnt_point / fstype / storage_dev，以便 vfs_format 按路径反查、
+     *       以及原样重挂。槽位不会被回收，故整个生命周期内最多可挂载
+     *       @c VFS_MAX_MOUNTS 个**不同**的挂载点（同一点可反复卸载/重挂）。
      * @note 未开 VFS_ENABLE_DYNAMIC_MOUNT 时返回 -ENOTSUP
      * @note 并发：仅限启动/关闭阶段单线程调用（见 vfs_mount）。
      */
@@ -588,8 +644,11 @@ extern "C"
      * 供 shell、生产测试等需要的“列出挂载点”场景：从 idx=0 开始递增直到
      * 返回 0。本接口不分配任何资源，调用方自带循环变量。
      *
+     * 只遍历**已挂载**的卷："已配置未挂载"的槽位（mount 失败 / 已卸载）不计入。
+     *
      * @param idx       遍历下标（从 0 开始）
-     * @param mnt_point 输出挂载点字符串（如 "/lfs"）；可为 NULL
+     * @param mnt_point 输出挂载点字符串（如 "/lfs"）；可为 NULL。指向 core 内部的
+     *                  **装配层原始字符串**（非副本），格式见 vfs_mount_t::mnt_point
      * @param fstype    输出 vfs_fstype_t；可为 NULL
      * @param flags     输出 VFS_MNT_* 标志；可为 NULL
      * @retval 1 命中，输出参数已填充

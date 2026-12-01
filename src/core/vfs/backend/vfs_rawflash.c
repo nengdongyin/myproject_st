@@ -378,15 +378,7 @@ static int raw_closedir(vfs_obj_t *d)
  *  虚函数表
  * ================================================================ */
 
-const vfs_fs_ops_t vfs_rawflash_ops = {
-    .name = "rawflash",
-    .caps = VFS_CAP_TRUNCATE
-#if VFS_RAWFLASH_ENABLE_APPEND
-            | VFS_CAP_APPEND
-#endif
-    ,
-    .mount = raw_mount,
-    .unmount = raw_unmount,
+static const vfs_file_ops_t rawflash_file_ops = {
     .open = raw_open,
     .read = raw_read,
     .write = raw_write,
@@ -395,19 +387,24 @@ const vfs_fs_ops_t vfs_rawflash_ops = {
     .tell = raw_tell,
     .sync = raw_sync,
     .truncate = raw_truncate,
-    .stat = raw_stat,
-    .unlink = raw_unlink,
-    .rename = NULL,
-    .mkdir = NULL,
-    .statvfs = NULL,
-    .format = NULL,
 #if VFS_ENABLE_DIR
     .opendir = raw_opendir,
     .readdir = raw_readdir,
     .closedir = raw_closedir,
-#else
-    .opendir = NULL,
-    .readdir = NULL,
-    .closedir = NULL,
 #endif
+};
+
+/* rename / mkdir / statvfs / format 均不支持：省略即 NULL */
+const vfs_fs_ops_t vfs_rawflash_ops = {
+    .name = "rawflash",
+    .caps = VFS_CAP_TRUNCATE
+#if VFS_RAWFLASH_ENABLE_APPEND
+            | VFS_CAP_APPEND
+#endif
+    ,
+    .fops = &rawflash_file_ops,
+    .mount = raw_mount,
+    .unmount = raw_unmount,
+    .stat = raw_stat,
+    .unlink = raw_unlink,
 };

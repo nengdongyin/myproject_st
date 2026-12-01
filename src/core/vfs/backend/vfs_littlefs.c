@@ -291,7 +291,7 @@ int vfs_littlefs_format_bdev(const vfs_bdev_t *bdev)
 
     /* 防御：该 bdev 已挂到某个 lfs_mnt_t 上则拒绝。直接（绕过 vfs_format）格式化
      * 一个已挂载卷，会把介质擦成新 FS 而原 lfs_t 上下文失效（与 FatFs 后端同理）。
-     * vfs_format 路径下 mount_point_find 已保证未挂载，此检查不会误触。 */
+     * vfs_format 路径下已先行校验 mp->fs == NULL（未挂载），此检查不会误触。 */
     for (int i = 0; i < VFS_MAX_MOUNTS; i++)
         if (g_lfs_mnts[i].used && g_lfs_mnts[i].bdev == bdev)
             return -EBUSY;
@@ -601,12 +601,7 @@ static int lfs_vfs_closedir(vfs_obj_t *d)
  *  虚函数表
  * ================================================================ */
 
-const vfs_fs_ops_t vfs_littlefs_ops = {
-    .name = "littlefs",
-    .caps = VFS_CAP_APPEND | VFS_CAP_TRUNCATE | VFS_CAP_FORMAT,
-    .mount = lfs_vfs_mount,
-    .unmount = lfs_vfs_unmount,
-    .format = vfs_littlefs_format_bdev,
+static const vfs_file_ops_t lfs_file_ops = {
     .open = lfs_vfs_open,
     .read = lfs_vfs_read,
     .write = lfs_vfs_write,
@@ -615,20 +610,25 @@ const vfs_fs_ops_t vfs_littlefs_ops = {
     .tell = lfs_vfs_tell,
     .sync = lfs_vfs_sync,
     .truncate = lfs_vfs_truncate,
+#if VFS_ENABLE_DIR
+    .opendir = lfs_vfs_opendir,
+    .readdir = lfs_vfs_readdir,
+    .closedir = lfs_vfs_closedir,
+#endif
+};
+
+const vfs_fs_ops_t vfs_littlefs_ops = {
+    .name = "littlefs",
+    .caps = VFS_CAP_APPEND | VFS_CAP_TRUNCATE | VFS_CAP_FORMAT,
+    .fops = &lfs_file_ops,
+    .mount = lfs_vfs_mount,
+    .unmount = lfs_vfs_unmount,
+    .format = vfs_littlefs_format_bdev,
     .stat = lfs_vfs_stat,
     .unlink = lfs_vfs_unlink,
     .rename = lfs_vfs_rename,
     .mkdir = lfs_vfs_mkdir,
     .statvfs = lfs_vfs_statvfs,
-#if VFS_ENABLE_DIR
-    .opendir = lfs_vfs_opendir,
-    .readdir = lfs_vfs_readdir,
-    .closedir = lfs_vfs_closedir,
-#else
-    .opendir = NULL,
-    .readdir = NULL,
-    .closedir = NULL,
-#endif
 };
 
 #endif /* VFS_ENABLE_LFS */

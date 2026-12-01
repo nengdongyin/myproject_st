@@ -59,8 +59,7 @@ typedef struct vfs_handle
     uint8_t kind;             /**< VFS_KIND_FILE / VFS_KIND_DIR */
     uint8_t node_write;       /**< 1=本句柄以写意图打开（节点写计数用） */
     int oflags;               /**< 打开时的 VFS_O_* 原始标志 */
-    const vfs_fs_ops_t *fs;   /**< 所属后端虚函数表 */
-    vfs_obj_t obj;            /**< 会话对象（mp + priv）：文件/目录共用 */
+    vfs_obj_t obj;            /**< 会话对象（mp + priv）：文件/目录共用；后端表即 obj.mp->fs */
     vfs_node_t *node;         /**< 文件名下登记的打开态节点（OPEN_GUARD 关时恒 NULL） */
 } vfs_handle_t;
 
@@ -78,15 +77,6 @@ typedef struct
     const char *name;          /**< 块设备全局唯一名字 */
     const vfs_bdev_t *bdev;    /**< 分区切片指针 */
 } vfs_bdev_entry_t;
-
-/** @brief 挂载配置登记项（路径 → FS 类型 + 块设备），供 vfs_format 按路径解析 */
-typedef struct
-{
-    uint8_t used;                  /**< 槽位占用标记 */
-    char mnt_point[VFS_PATH_MAX];  /**< 规范挂载点（去尾部 '/'） */
-    uint8_t fstype;                /**< vfs_fstype_t */
-    const vfs_bdev_t *bdev;        /**< 记录时解析的块设备（介质缺失时为 NULL） */
-} vfs_mnt_cfg_entry_t;
 
 /**
  * @brief 打开句柄总槽数（文件 + 目录共用一个池，靠 kind 区分）
@@ -108,10 +98,14 @@ static int g_bdev_n;
 static vfs_bdev_t g_bdev_pool[VFS_MAX_BDEVS];
 /** @brief 已用 bdev 池槽数 */
 static int g_bdev_pool_n;
-/** @brief 挂载点表（静态池） */
+/**
+ * @brief 挂载点表（静态池）—— 已配置未挂载 / 已挂载两种状态共用这一张表
+ *
+ * 槽位在 mount 时分配并**永久保留**直到 vfs_deinit：即使后端 mount 失败也留着
+ * （fs == NULL），这样 vfs_format 仍能按路径反查 fstype/storage_dev，后续可重试挂载。
+ * 原先为此单独维护的 g_mnt_cfgs 注册表已并入本表。
+ */
 static vfs_mount_t g_mounts[VFS_MAX_MOUNTS];
-/** @brief 挂载配置注册表（静态池）：mount 时登记、挂载失败也保留，供 vfs_format 解析 */
-static vfs_mnt_cfg_entry_t g_mnt_cfgs[VFS_MAX_MOUNTS];
 /** @brief 打开句柄池（静态池，零堆：文件与目录共用） */
 static vfs_handle_t g_handles[VFS_MAX_HANDLES];
 /** @brief 已用文件句柄数（卡 VFS_MAX_OPEN_FILES） */
@@ -160,61 +154,24 @@ static size_t mnt_point_norm_len(const char *p)
     return l;
 }
 
-/** @brief 在挂载配置注册表中按挂载点查找（容忍尾部 '/'） */
-static const vfs_mnt_cfg_entry_t *mount_cfg_find(const char *mnt_point)
+/**
+ * @brief 按挂载点查挂载槽（**含"已配置未挂载"槽**；容忍尾部 '/'）
+ * @details 唯一的挂载点查找入口：mount 查重、vfs_unmount、vfs_format 都走这里，
+ *          需要区分状态时由调用方看返回槽的 @c fs 是否为 NULL。
+ * @return 命中槽指针；未配置返回 NULL
+ */
+static vfs_mount_t *mount_slot_find(const char *mnt_point)
 {
     if (!mnt_point)
         return NULL;
     size_t plen = mnt_point_norm_len(mnt_point);
     for (int i = 0; i < VFS_MAX_MOUNTS; i++)
     {
-        if (g_mnt_cfgs[i].used && strlen(g_mnt_cfgs[i].mnt_point) == plen &&
-            strncmp(g_mnt_cfgs[i].mnt_point, mnt_point, plen) == 0)
-            return &g_mnt_cfgs[i];
-    }
-    return NULL;
-}
-
-/** @brief 在活动挂载点表中按挂载点查找（容忍尾部 '/'；未挂载返回 NULL） */
-static vfs_mount_t *mount_point_find(const char *mnt_point)
-{
-    if (!mnt_point)
-        return NULL;
-    size_t plen = mnt_point_norm_len(mnt_point);
-    for (int i = 0; i < VFS_MAX_MOUNTS; i++)
-    {
-        if (g_mounts[i].used && g_mounts[i].mnt_len == plen &&
+        if (g_mounts[i].used && (size_t)g_mounts[i].mnt_len == plen &&
             strncmp(g_mounts[i].mnt_point, mnt_point, plen) == 0)
             return &g_mounts[i];
     }
     return NULL;
-}
-
-/** @brief 登记挂载配置（已存在则更新；表满则忽略，与 g_mounts 同上限不致溢出） */
-static void mount_cfg_record(const char *mnt_point, uint8_t fstype, const vfs_bdev_t *bdev)
-{
-    for (int i = 0; i < VFS_MAX_MOUNTS; i++)
-    {
-        if (g_mnt_cfgs[i].used && strcmp(g_mnt_cfgs[i].mnt_point, mnt_point) == 0)
-        {
-            g_mnt_cfgs[i].fstype = fstype;
-            g_mnt_cfgs[i].bdev = bdev;
-            return;
-        }
-    }
-    for (int i = 0; i < VFS_MAX_MOUNTS; i++)
-    {
-        if (!g_mnt_cfgs[i].used)
-        {
-            memset(&g_mnt_cfgs[i], 0, sizeof(g_mnt_cfgs[i]));
-            g_mnt_cfgs[i].used = 1;
-            strncpy(g_mnt_cfgs[i].mnt_point, mnt_point, VFS_PATH_MAX - 1);
-            g_mnt_cfgs[i].mnt_point[VFS_PATH_MAX - 1] = '\0';
-            g_mnt_cfgs[i].fstype = fstype;
-            g_mnt_cfgs[i].bdev = bdev;
-            return;
-        }
-    }
 }
 
 /**
@@ -285,6 +242,19 @@ static void handle_free(vfs_handle_t *h)
         g_nfiles--;
     memset(h, 0, sizeof(*h));
     VFS_UNLOCK(g_core_lock);
+}
+
+/**
+ * @brief 取句柄所属后端的**对象级**虚函数表（fops）
+ *
+ * 句柄不自己存 fops：唯一真相是 obj.mp->fs->fops。句柄有效 ⇒ obj.mp 有效；
+ * 而 obj.mp->fs 仅在"已配置未挂载"槽为 NULL，那种槽不可能有句柄（vfs_resolve
+ * 会跳过它），故正常路径下返回值非 NULL。
+ */
+static inline const vfs_file_ops_t *h_fops(const vfs_handle_t *h)
+{
+    const vfs_fs_ops_t *fs = h->obj.mp->fs;
+    return fs ? fs->fops : NULL;
 }
 
 /* ================================================================
@@ -516,8 +486,8 @@ static int vfs_resolve(const char *path, char norm[VFS_PATH_MAX],
     for (int i = 0; i < VFS_MAX_MOUNTS; i++)
     {
         vfs_mount_t *mp = &g_mounts[i];
-        if (!mp->used)
-            continue;
+        if (!mp->used || !mp->fs)
+            continue; /* 跳过空闲槽与"已配置未挂载"槽 */
 
         size_t l = mp->mnt_len;
         if (l < best_len || l == 0)
@@ -566,11 +536,16 @@ static int flags_is_write(int flags)
 
 /**
  * @brief 挂载单个卷（内部实现，静态表与动态挂载共用）
- * @details 流程：校验挂载点并规范化尾部 '/' → 查后端注册表 → 持核心锁
- *          查重 + 分配挂载槽 → 绑定 bdev 与后端配置 → 建每挂载点锁 →
- *          调用后端 mount() 填充 fs_ctx。任一步失败即回滚已分配资源。
- * @param cfg 挂载配置（不能为 NULL）
- * @return 0 成功；-EINVAL 参数错，-EEXIST 挂载点重复，-ENOSPC 槽/锁耗尽，
+ * @details 流程：校验挂载点并算出有效长度 → 查后端注册表 → 持核心锁
+ *          查重 + 分配/复用挂载槽 → 绑定 bdev 与后端配置 → 建每挂载点锁 →
+ *          调用后端 mount() 填充 fs_ctx。
+ *
+ *          **回滚语义（与旧实现不同）**：挂载失败**不释放槽位**，只把 fs 置回
+ *          NULL 并销毁锁 —— 槽位停留在"已配置未挂载"态。这样 vfs_format 仍能按
+ *          路径反查到 fstype / storage_dev（SD 乱数据场景），之后可原样重试挂载。
+ * @param cfg 挂载配置（不能为 NULL；cfg 本身可临时，但 cfg->mnt_point 指向的字符串
+ *            与 cfg->fs_data 指向的对象须覆盖整个挂载期）
+ * @return 0 成功；-EINVAL 参数错，-EEXIST 该挂载点已挂载，-ENOSPC 槽/锁耗尽，
  *         -ENOTSUP 类型未注册，< 0 后端 mount 失败的错误码
  */
 static int mount_one(const vfs_mount_cfg_t *cfg)
@@ -578,70 +553,75 @@ static int mount_one(const vfs_mount_cfg_t *cfg)
     if (!cfg || !cfg->mnt_point || cfg->mnt_point[0] != '/')
         return -EINVAL;
 
-    size_t plen = strlen(cfg->mnt_point);
+    /* 挂载点有效长度按"去尾部 '/'"计算；字符串本体直接引用装配层，不复制 */
+    size_t plen = mnt_point_norm_len(cfg->mnt_point);
     if (plen == 0 || plen >= VFS_PATH_MAX)
         return -EINVAL;
 
-    /* 规范化挂载点：去除尾部 '/' */
-    char norm[VFS_PATH_MAX];
-    memcpy(norm, cfg->mnt_point, plen + 1);
-    while (plen > 1 && norm[plen - 1] == '/')
-        norm[--plen] = '\0';
-
     const vfs_fs_ops_t *ops = registry_find(cfg->fstype);
-    if (!ops || !ops->open)
+    if (!ops || !ops->fops || !ops->fops->open)
         return -ENOTSUP; /* 文件系统类型未注册 / 不是有效后端 */
 
-    /* 分配挂载槽（持核心锁，并顺带查重） */
+    /*
+     * 分配挂载槽（持核心锁，并顺带查重）：
+     *   - 命中且已挂载 → -EEXIST；
+     *   - 命中但仅"已配置未挂载"（上次 mount 失败）→ 复用该槽重试；
+     *   - 未命中 → 取第一个空闲槽。
+     */
     vfs_mount_t *mp = NULL;
     VFS_LOCK(g_core_lock);
     for (int i = 0; i < VFS_MAX_MOUNTS; i++)
     {
-        if (g_mounts[i].used && g_mounts[i].mnt_len == plen &&
-            strncmp(g_mounts[i].mnt_point, norm, plen) == 0)
+        if (!g_mounts[i].used || (size_t)g_mounts[i].mnt_len != plen ||
+            strncmp(g_mounts[i].mnt_point, cfg->mnt_point, plen) != 0)
+            continue;
+        if (g_mounts[i].fs)
         {
             VFS_UNLOCK(g_core_lock);
-            return -EEXIST; /* 挂载点重复 */
+            return -EEXIST; /* 挂载点已挂载 */
         }
+        mp = &g_mounts[i]; /* 已配置未挂载：复用槽位（挂载失败后重试的路径） */
+        break;
     }
-    for (int i = 0; i < VFS_MAX_MOUNTS; i++)
+    if (!mp)
     {
-        if (!g_mounts[i].used)
+        for (int i = 0; i < VFS_MAX_MOUNTS; i++)
         {
-            mp = &g_mounts[i];
-            break;
+            if (!g_mounts[i].used)
+            {
+                mp = &g_mounts[i];
+                break;
+            }
         }
     }
     if (mp)
     {
+        /* 槽位本身就是"挂载配置记录"：fs == NULL 表示已配置未挂载，供 vfs_format 反查。
+         * 身份字段在锁内一次写完，保证不变式 used == 1 ⇒ mnt_point != NULL &&
+         * mnt_len > 0（否则 mount_slot_find 可能读到半初始化的槽）。 */
         memset(mp, 0, sizeof(*mp));
         mp->used = 1;
+        mp->mnt_point = cfg->mnt_point;
+        mp->mnt_len = (uint16_t)plen;
+        mp->fstype = cfg->fstype;
+        mp->flags = cfg->flags;
+        mp->fs_data = cfg->fs_data; /* [in]  装配层配置：mount 只读 */
+        mp->fs_ctx = NULL;          /* [out] backend 运行时实例：mount 填充 */
     }
     VFS_UNLOCK(g_core_lock);
     if (!mp)
         return -ENOSPC;
 
-    memcpy(mp->mnt_point, norm, plen + 1);
-    mp->mnt_len = plen;
-    mp->fstype = cfg->fstype;
-    mp->fs = ops;
-    mp->flags = cfg->flags;
-    mp->fs_data = cfg->fs_data; /* [in]  装配层配置：mount 只读 */
-    mp->fs_ctx = NULL;          /* [out] backend 运行时实例：mount 填充 */
     mp->storage_dev = bdev_find(cfg->bdev_name);
 
-    /* 登记挂载配置（挂载失败也保留，供 vfs_format 解析未挂载的卷） */
-    mount_cfg_record(norm, cfg->fstype, mp->storage_dev);
-
-    /* 每挂载点锁 */
+    /* 每挂载点锁（失败时槽位保留为"已配置未挂载"） */
 #if VFS_ENABLE_MP_LOCK
     mp->lock = VFS_LOCK_CREATE();
     if (!mp->lock)
-    {
-        mp->used = 0;
         return -ENOSPC;
-    }
 #endif
+
+    mp->fs = ops; /* 先填表：后端 mount 期间可见；失败时置回 NULL */
 
     /* 调后端 mount（可选） */
     if (ops->mount)
@@ -650,7 +630,8 @@ static int mount_one(const vfs_mount_cfg_t *cfg)
         if (rc < 0)
         {
             VFS_LOCK_DESTROY(mp->lock);
-            mp->used = 0;
+            mp->lock = NULL;
+            mp->fs = NULL; /* 退回"已配置未挂载"态，供 vfs_format 反查 */
             return rc;
         }
     }
@@ -670,7 +651,6 @@ int vfs_init(void)
     memset(g_bdevs, 0, sizeof(g_bdevs));
     memset(g_bdev_pool, 0, sizeof(g_bdev_pool));
     memset(g_mounts, 0, sizeof(g_mounts));
-    memset(g_mnt_cfgs, 0, sizeof(g_mnt_cfgs));
     memset(g_handles, 0, sizeof(g_handles));
     g_nfiles = 0;
     g_ndirs = 0;
@@ -706,16 +686,17 @@ void vfs_deinit(void)
         vfs_handle_t *h = &g_handles[i];
         if (!h->used)
             continue;
+        const vfs_file_ops_t *fop = h->obj.mp ? h_fops(h) : NULL;
         if (h->kind == VFS_KIND_FILE)
         {
-            if (h->fs && h->fs->close)
-                h->fs->close(&h->obj);
+            if (fop && fop->close)
+                fop->close(&h->obj);
             node_release(h->node, h->node_write);
         }
         else
         {
-            if (h->fs && h->fs->closedir)
-                h->fs->closedir(&h->obj);
+            if (fop && fop->closedir)
+                fop->closedir(&h->obj);
         }
     }
     memset(g_handles, 0, sizeof(g_handles));
@@ -725,7 +706,7 @@ void vfs_deinit(void)
     memset(g_nodes, 0, sizeof(g_nodes)); /* 兜底：正常路径下节点已随 close 全部回收 */
 #endif
 
-    /* 卸载所有挂载点 */
+    /* 卸载所有挂载点（配置槽保留，fs 置空即可视为未挂载） */
     for (i = 0; i < VFS_MAX_MOUNTS; i++)
     {
         vfs_mount_t *mp = &g_mounts[i];
@@ -733,10 +714,10 @@ void vfs_deinit(void)
             continue;
         if (mp->fs && mp->fs->unmount)
             mp->fs->unmount(mp);
-        VFS_LOCK_DESTROY(mp->lock);
+        if (mp->lock)
+            VFS_LOCK_DESTROY(mp->lock);
     }
     memset(g_mounts, 0, sizeof(g_mounts));
-    memset(g_mnt_cfgs, 0, sizeof(g_mnt_cfgs));
     memset(g_registry, 0, sizeof(g_registry));
     memset(g_bdevs, 0, sizeof(g_bdevs));
     g_bdev_n = 0;
@@ -748,7 +729,9 @@ void vfs_deinit(void)
 
 int vfs_register(uint8_t fstype, const vfs_fs_ops_t *ops)
 {
-    if (!ops)
+    /* fops 是必需项：没有它连 open 都做不了。在注册处就拒掉，避免拖到
+     * mount_one / vfs_open 才报 -ENOTSUP（那时已很难定位是哪一行配错了）。 */
+    if (!ops || !ops->fops || !ops->fops->open)
         return -EINVAL;
 
     VFS_LOCK(g_core_lock);
@@ -874,15 +857,9 @@ int vfs_unmount(const char *mnt_point)
         return -EINVAL;
 
     VFS_LOCK(g_core_lock);
-    vfs_mount_t *mp = NULL;
-    for (int i = 0; i < VFS_MAX_MOUNTS; i++)
-    {
-        if (g_mounts[i].used && strcmp(g_mounts[i].mnt_point, mnt_point) == 0)
-        {
-            mp = &g_mounts[i];
-            break;
-        }
-    }
+    vfs_mount_t *mp = mount_slot_find(mnt_point);
+    if (mp && !mp->fs)
+        mp = NULL; /* 已配置未挂载：视作不存在 */
     VFS_UNLOCK(g_core_lock);
     if (!mp)
         return -ENOENT;
@@ -897,15 +874,20 @@ int vfs_unmount(const char *mnt_point)
         }
     VFS_UNLOCK(g_core_lock);
 
-    if (mp->fs && mp->fs->unmount)
+    if (mp->fs->unmount)
     {
         int rc = mp->fs->unmount(mp);
         if (rc < 0)
             return rc;
     }
-    VFS_LOCK_DESTROY(mp->lock);
+    if (mp->lock)
+        VFS_LOCK_DESTROY(mp->lock);
     VFS_LOCK(g_core_lock);
-    memset(mp, 0, sizeof(*mp));
+    /* 退回"已配置未挂载"态：保留 mnt_point / fstype / storage_dev，供 vfs_format 与重挂 */
+    mp->fs = NULL;
+    mp->fs_ctx = NULL;
+    mp->lock = NULL;
+    mp->flags = 0;
     VFS_UNLOCK(g_core_lock);
     return 0;
 }
@@ -930,23 +912,25 @@ int vfs_format(const char *path)
     if (rc < 0)
         return rc;
 
-    /* 由挂载配置注册表解析（不要求卷已挂载：SD 乱数据挂载失败后仍可解析） */
-    const vfs_mnt_cfg_entry_t *e = mount_cfg_find(norm);
-    if (!e)
+    /* 直接查挂载槽（不要求卷已挂载：SD 乱数据挂载失败后仍可解析） */
+    VFS_LOCK(g_core_lock);
+    vfs_mount_t *mp = mount_slot_find(norm);
+    VFS_UNLOCK(g_core_lock);
+    if (!mp)
         return -ENOENT;
 
-    const vfs_fs_ops_t *ops = registry_find(e->fstype);
+    const vfs_fs_ops_t *ops = registry_find(mp->fstype);
     if (!ops || !ops->format || !(ops->caps & VFS_CAP_FORMAT))
         return -ENOTSUP;
 
-    if (!e->bdev)
+    if (!mp->storage_dev)
         return -ENOENT; /* 介质未就绪（如未插卡） */
 
     /* 卷已挂载则拒绝：格式化会破坏活动挂载点，须先 vfs_unmount */
-    if (mount_point_find(e->mnt_point))
+    if (mp->fs)
         return -EBUSY;
 
-    return ops->format(e->bdev);
+    return ops->format(mp->storage_dev);
 }
 
 const vfs_fs_ops_t *vfs_fstype_lookup(uint8_t fstype)
@@ -960,8 +944,8 @@ int vfs_mount_get(size_t idx, const char **mnt_point, uint8_t *fstype, uint8_t *
 
     for (int i = 0; i < VFS_MAX_MOUNTS; i++)
     {
-        if (!g_mounts[i].used)
-            continue;
+        if (!g_mounts[i].used || !g_mounts[i].fs)
+            continue; /* 只列出已挂载的卷 */
         if (seen++ != idx)
             continue;
 
@@ -997,7 +981,8 @@ vfs_fd_t vfs_open(const char *path, int flags)
         return rc;
 
     const vfs_fs_ops_t *fs = mp->fs;
-    if (!fs || !fs->open)
+    const vfs_file_ops_t *fop = fs ? fs->fops : NULL;
+    if (!fop || !fop->open)
         return -ENOTSUP;
 
     /* 只读挂载点上的写意图 → -EROFS */
@@ -1025,7 +1010,6 @@ vfs_fd_t vfs_open(const char *path, int flags)
         return -ENFILE;
     }
 
-    h->fs = fs;
     h->oflags = flags;
     h->node = node;
     h->node_write = (uint8_t)want_write;
@@ -1033,7 +1017,7 @@ vfs_fd_t vfs_open(const char *path, int flags)
     h->obj.priv = NULL;
 
     mp_lock(mp);
-    rc = fs->open(&h->obj, rel, flags);
+    rc = fop->open(&h->obj, rel, flags);
     mp_unlock(mp);
 
     if (rc < 0)
@@ -1051,11 +1035,12 @@ int vfs_close(vfs_fd_t fd)
     if (!h)
         return -EBADF;
 
+    const vfs_file_ops_t *fop = h_fops(h);
     int rc = 0;
-    if (h->fs && h->fs->close)
+    if (fop && fop->close)
     {
         mp_lock(h->obj.mp);
-        rc = h->fs->close(&h->obj);
+        rc = fop->close(&h->obj);
         mp_unlock(h->obj.mp);
     }
     node_release(h->node, h->node_write);
@@ -1068,11 +1053,12 @@ int32_t vfs_read(vfs_fd_t fd, void *buf, size_t n)
     vfs_handle_t *h = handle_get(fd, VFS_KIND_FILE);
     if (!h)
         return -EBADF;
-    if (!h->fs->read)
+    const vfs_file_ops_t *fop = h_fops(h);
+    if (!fop || !fop->read)
         return -ENOTSUP;
 
     mp_lock(h->obj.mp);
-    int32_t rc = h->fs->read(&h->obj, buf, n);
+    int32_t rc = fop->read(&h->obj, buf, n);
     mp_unlock(h->obj.mp);
     return rc;
 }
@@ -1082,11 +1068,12 @@ int32_t vfs_write(vfs_fd_t fd, const void *buf, size_t n)
     vfs_handle_t *h = handle_get(fd, VFS_KIND_FILE);
     if (!h)
         return -EBADF;
-    if (!h->fs->write)
+    const vfs_file_ops_t *fop = h_fops(h);
+    if (!fop || !fop->write)
         return -ENOTSUP;
 
     mp_lock(h->obj.mp);
-    int32_t rc = h->fs->write(&h->obj, buf, n);
+    int32_t rc = fop->write(&h->obj, buf, n);
     mp_unlock(h->obj.mp);
     return rc;
 }
@@ -1096,11 +1083,12 @@ int32_t vfs_lseek(vfs_fd_t fd, int32_t off, int whence)
     vfs_handle_t *h = handle_get(fd, VFS_KIND_FILE);
     if (!h)
         return -EBADF;
-    if (!h->fs->lseek)
+    const vfs_file_ops_t *fop = h_fops(h);
+    if (!fop || !fop->lseek)
         return -ENOTSUP;
 
     mp_lock(h->obj.mp);
-    int32_t rc = h->fs->lseek(&h->obj, off, whence);
+    int32_t rc = fop->lseek(&h->obj, off, whence);
     mp_unlock(h->obj.mp);
     return rc;
 }
@@ -1110,11 +1098,12 @@ int32_t vfs_tell(vfs_fd_t fd)
     vfs_handle_t *h = handle_get(fd, VFS_KIND_FILE);
     if (!h)
         return -EBADF;
-    if (!h->fs->tell)
+    const vfs_file_ops_t *fop = h_fops(h);
+    if (!fop || !fop->tell)
         return -ENOTSUP;
 
     mp_lock(h->obj.mp);
-    int32_t rc = h->fs->tell(&h->obj);
+    int32_t rc = fop->tell(&h->obj);
     mp_unlock(h->obj.mp);
     return rc;
 }
@@ -1124,11 +1113,12 @@ int vfs_sync(vfs_fd_t fd)
     vfs_handle_t *h = handle_get(fd, VFS_KIND_FILE);
     if (!h)
         return -EBADF;
-    if (!h->fs->sync)
+    const vfs_file_ops_t *fop = h_fops(h);
+    if (!fop || !fop->sync)
         return 0; /* 无 sync 视为已同步 */
 
     mp_lock(h->obj.mp);
-    int rc = h->fs->sync(&h->obj);
+    int rc = fop->sync(&h->obj);
     mp_unlock(h->obj.mp);
     return rc;
 }
@@ -1138,17 +1128,18 @@ int32_t vfs_pread(vfs_fd_t fd, void *buf, size_t n, int32_t off)
     vfs_handle_t *h = handle_get(fd, VFS_KIND_FILE);
     if (!h)
         return -EBADF;
-    if (!h->fs->lseek || !h->fs->read)
+    const vfs_file_ops_t *fop = h_fops(h);
+    if (!fop || !fop->lseek || !fop->read)
         return -ENOTSUP;
 
     mp_lock(h->obj.mp);
-    int32_t seek_rc = h->fs->lseek(&h->obj, off, VFS_SEEK_SET);
+    int32_t seek_rc = fop->lseek(&h->obj, off, VFS_SEEK_SET);
     if (seek_rc < 0)
     {
         mp_unlock(h->obj.mp);
         return seek_rc;
     }
-    int32_t rc = h->fs->read(&h->obj, buf, n);
+    int32_t rc = fop->read(&h->obj, buf, n);
     mp_unlock(h->obj.mp);
     return rc;
 }
@@ -1165,11 +1156,13 @@ int vfs_truncate(vfs_fd_t fd, int32_t len)
         return -EINVAL;
     if (h->obj.mp->flags & VFS_MNT_RO)
         return -EROFS;
-    if (!(h->fs->caps & VFS_CAP_TRUNCATE) || !h->fs->truncate)
+    const vfs_fs_ops_t *fs = h->obj.mp->fs;
+    const vfs_file_ops_t *fop = h_fops(h);
+    if (!fs || !fop || !(fs->caps & VFS_CAP_TRUNCATE) || !fop->truncate)
         return -ENOTSUP;
 
     mp_lock(h->obj.mp);
-    int rc = h->fs->truncate(&h->obj, len);
+    int rc = fop->truncate(&h->obj, len);
     mp_unlock(h->obj.mp);
     return rc;
 }
@@ -1347,19 +1340,19 @@ vfs_fd_t vfs_opendir(const char *path)
     int rc = vfs_resolve(path, norm, &mp, &rel);
     if (rc < 0)
         return rc;
-    if (!mp->fs || !mp->fs->opendir)
+    const vfs_file_ops_t *fop = mp->fs ? mp->fs->fops : NULL;
+    if (!fop || !fop->opendir)
         return -ENOTSUP;
 
     vfs_handle_t *h = handle_alloc(VFS_KIND_DIR);
     if (!h)
         return -ENFILE;
 
-    h->fs = mp->fs;
     h->obj.mp = mp;
     h->obj.priv = NULL;
 
     mp_lock(mp);
-    rc = mp->fs->opendir(&h->obj, rel);
+    rc = fop->opendir(&h->obj, rel);
     mp_unlock(mp);
     if (rc < 0)
     {
@@ -1374,11 +1367,12 @@ int vfs_readdir(vfs_fd_t fd, vfs_dirent_t *ent)
     vfs_handle_t *h = handle_get(fd, VFS_KIND_DIR);
     if (!h || !ent)
         return -EBADF;
-    if (!h->fs->readdir)
+    const vfs_file_ops_t *fop = h_fops(h);
+    if (!fop || !fop->readdir)
         return -ENOTSUP;
 
     mp_lock(h->obj.mp);
-    int rc = h->fs->readdir(&h->obj, ent);
+    int rc = fop->readdir(&h->obj, ent);
     mp_unlock(h->obj.mp);
     return rc;
 }
@@ -1389,11 +1383,12 @@ int vfs_closedir(vfs_fd_t fd)
     if (!h)
         return -EBADF;
 
+    const vfs_file_ops_t *fop = h_fops(h);
     int rc = 0;
-    if (h->fs && h->fs->closedir)
+    if (fop && fop->closedir)
     {
         mp_lock(h->obj.mp);
-        rc = h->fs->closedir(&h->obj);
+        rc = fop->closedir(&h->obj);
         mp_unlock(h->obj.mp);
     }
     handle_free(h);
