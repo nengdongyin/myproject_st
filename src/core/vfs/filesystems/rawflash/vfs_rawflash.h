@@ -59,6 +59,7 @@
 #define VFS_RAWFLASH_H
 
 #include "vfs.h"
+#include "vfs_private.h" /* 填 vfs_fs_ops_t / 读写 mp->fs_ctx、f->priv 需要完整定义 */
 
 /**
  * @brief 追加写支持（尾部续写）。默认关闭，行为与旧版一致。

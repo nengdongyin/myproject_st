@@ -3,7 +3,7 @@
  * @brief FAL 介质驱动 —— 把 FAL flash 设备包装为 vfs_storage_t（装配/驱动层）
  *
  * FAL 只作为"介质驱动/几何提供者之一"出现在装配层，**不属于 VFS 核心**：
- * 本文件位于 src/core/vfs/storage/，其存在与否由 STORAGE_DRV_FAL_ENABLE 控制。
+ * 本文件位于 src/core/vfs/bdev/，其存在与否由 STORAGE_DRV_FAL_ENABLE 控制。
  * 若工程不使用 FAL，可不编译本驱动，改用其它 storage_drv_*（如裸 flash / SD）。
  *
  * 提供两种几何来源：

@@ -2,7 +2,7 @@
  * @file filesystem_init.h
  * @brief 文件系统启动装配 —— 挂载全部卷, 并把逐卷真实结果回显到启动日志
  *
- * @par 与 core/vfs/storage 的分工
+ * @par 与 core/vfs/bdev 的分工
  * `storage_config_init()` (core) 是**装配实现**: 按 s_parts / s_mounts 两张
  * 静态表注册 bdev、注册文件系统类型、逐个挂载点挂载。
  * 本文件是**应用层包装**: 在启动顺序表里占一步, 把结果渲染成 `[BOOT 5/7]`。

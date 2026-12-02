@@ -37,9 +37,8 @@ src/core/shell/shell_cfg_user.h
 -Isrc/core/console
 -Isrc/core/debug
 -Isrc/core/vfs
--Isrc/core/vfs/backend
--Isrc/core/vfs/rawflash
--Isrc/core/vfs/storage
+-Isrc/core/vfs/include
+-Isrc/core/vfs/src
 -Isrc/platform
 -Isrc/platform/port
 -Isrc/platform/bsp

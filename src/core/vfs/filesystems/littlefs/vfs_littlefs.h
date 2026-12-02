@@ -20,6 +20,7 @@
 
 #include "vfs.h"
 #include "vfs_config.h"
+#include "vfs_private.h" /* 填 vfs_fs_ops_t / 读写 mp->fs_ctx、f->priv 需要完整定义 */
 
 #if VFS_ENABLE_LFS
 

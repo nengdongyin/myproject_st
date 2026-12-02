@@ -8,7 +8,7 @@
 
 #include "unity.h"
 #include "test_suite.h"
-#include "rawflash.h"
+#include "filesystems/rawflash/rawflash.h"
 #include "mock_storage.h"
 #include <string.h>
 #include <errno.h>

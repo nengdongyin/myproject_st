@@ -3,7 +3,7 @@
  * @brief POSIX 错误码兜底 —— 给不提供完整 <errno.h> 的工具链（ARM C 库 / armcc）
  *
  * @par 问题
- * 本工程的错误返回契约是「负 errno」（见 src/core/vfs/vfs.h 的 errno_contract
+ * 本工程的错误返回契约是「负 errno」（见 src/core/vfs/include/vfs.h 的 errno_contract
  * 与 src/platform/port/port_rtos.h）。这套宏来自 **POSIX**，而 ARM C 库
  * （Keil MDK 的 AC5 armcc / AC6 armclang）只保证 ISO C 的 EDOM / ERANGE / EILSEQ
  * 一族 —— ENOENT、ENOTSUP、ENOSPC、EROFS、EBADF…… 多半不存在。

@@ -20,6 +20,7 @@
  */
 
 #include "vfs.h"
+#include "vfs_private.h" /* vfs_obj / vfs_mount / 两张虚函数表 */
 #include <string.h>
 #include <errno.h>
 

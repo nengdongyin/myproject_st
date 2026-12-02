@@ -29,9 +29,9 @@
 
 #include "storage_config.h"
 #include "vfs.h"
-#include "vfs_littlefs.h"
-#include "vfs_rawflash.h"
-#include "vfs_fatfs.h"
+#include "filesystems/littlefs/vfs_littlefs.h"
+#include "filesystems/rawflash/vfs_rawflash.h"
+#include "filesystems/fatfs/vfs_fatfs.h"
 #include "storage_drv_fal.h"
 #include "storage_drv_sd.h"
 #include "fal.h"

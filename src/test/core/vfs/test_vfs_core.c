@@ -9,6 +9,7 @@
 #include "unity.h"
 #include "test_suite.h"
 #include "vfs.h"
+#include "vfs_private.h" /* mock 后端需填 vfs_fs_ops_t：内部结构见私有头 */
 #include <string.h>
 #include <errno.h>
 

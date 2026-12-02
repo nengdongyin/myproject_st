@@ -49,7 +49,7 @@ static const char *ft_state_name(ft_state_t state)
 /**
  * @brief status —— 打印协议链状态 / 文件传输会话状态
  *
- * @note 命令名用 `status` 而不是 `stat`: `stat` 已被 core/vfs/vfs_shell.c 的
+ * @note 命令名用 `status` 而不是 `stat`: `stat` 已被 core/vfs/src/vfs_shell.c 的
  *       文件 stat 占用, 两处同名会在链接期重复定义 `shellCmd_stat`
  *       (SHELL_EXPORT_CMD 按命令名生成全局符号)。
  *

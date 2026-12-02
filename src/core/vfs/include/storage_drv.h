@@ -18,9 +18,9 @@
  * @endverbatim
  *
  * 具体驱动（FAL flash / 裸 flash / SD 卡）**不在核心内**实现：由装配/驱动层
- * （src/core/vfs/storage/ 下的 storage_drv_fal.* 等）各自提供 vfs_storage_t 实例。
- * 核心（vfs_core/vfs_bdev/rawflash/backends）只带本接口头，不依赖任何具体介质
- * 或框架（如 FAL）；FAL 引用被限制在 storage/ 子目录内。
+ * （src/core/vfs/bdev/ 下的 storage_drv_fal.* 等）各自提供 vfs_storage_t 实例。
+ * 核心（src/ + filesystems/）只带本接口头，不依赖任何具体介质
+ * 或框架（如 FAL）；FAL 引用被限制在 bdev/ 子目录内。
  */
 
 #ifndef VFS_STORAGE_DRV_H
