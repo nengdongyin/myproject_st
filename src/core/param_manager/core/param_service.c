@@ -14,12 +14,15 @@
  *   | 0x04 PID_SYS_USERSET_RESET               | EXEC | [16.7] 清空选中 set (拒出厂) |
  *   | 0x05 PID_SYS_USERSET_DEFAULT_SAVE        | EXEC | [厂商扩展] 活动值 → 出厂分区 |
  *   | 0x06 PID_SYS_USERSET_DEFAULT_DELETE      | EXEC | [厂商扩展] 清空出厂分区 |
+ *   | 0x07 PID_SYS_USERSET_RESTORE_CODE        | EXEC | [厂商扩展] 活动值 → 代码默认值 |
  *
- * 0x00–0x04 对应 SFNC §16 特征; 0x05/0x06 是**厂商扩展** ——
+ * 0x00–0x04 对应 SFNC §16 特征; 0x05–0x07 是**厂商扩展** ——
  * SFNC 不允许操作出厂集 (UserSetDefault 仅用作"上电加载哪个"), 但产线要烧写出厂
- * 默认、售后要重建出厂集, 所以补上这两条。它们不受 SELECTOR 限制, 始终作用于
+ * 默认、售后要重建出厂集, 所以补上 0x05/0x06。它们不受 SELECTOR 限制, 始终作用于
  * 出厂分区, 并且是**唯一**能写/擦出厂集的入口 (SAVE / RESET 对出厂分区返回 READONLY)。
- * 这两条仅供自用 (产线 / 售后), 不进入对外 GenICam XML。
+ * 0x07 是第三类扩展: 把活动值恢复成代码默认值, 不动任何分区存储 —— 它刻意不做成
+ * SELECTOR 的枚举成员: "代码默认"不是 set, 没有分区驱动可切 (见 sys_select)。
+ * 这三条仅供自用 (产线 / 售后 / 现场复位), 不进入对外 GenICam XML。
  *
  * 出厂分区 (set 0) 对 SAVE / RESET 是**只读**的 —— 改出厂分区只走 0x05/0x06,
  * 这与"出厂集不该被普通保存操作覆盖"的语义一致。
@@ -116,6 +119,9 @@ PARAM_EXEC(userset_reset, PID_SYS_USERSET_RESET);
 PARAM_EXEC(userset_default_save, PID_SYS_USERSET_DEFAULT_SAVE);
 PARAM_EXEC(userset_default_delete, PID_SYS_USERSET_DEFAULT_DELETE);
 
+/** [厂商扩展] 恢复代码默认值 — 只动活动值与硬件, 不碰任何分区存储 */
+PARAM_EXEC(userset_restore_code, PID_SYS_USERSET_RESTORE_CODE);
+
 PARAM_TABLE(sys_params,
             &userset_selector.base,
             &userset_load.base,
@@ -123,7 +129,8 @@ PARAM_TABLE(sys_params,
             &userset_default.base,
             &userset_reset.base,
             &userset_default_save.base,
-            &userset_default_delete.base);
+            &userset_default_delete.base,
+            &userset_restore_code.base);
 
 /* ═══════════════════════════════════════════════════════════════════════
  *  UserSet 操作 — Select / Load / Save / Reset
@@ -249,6 +256,46 @@ static int sys_userset_reset(void)
 }
 
 /**
+ * @brief [厂商扩展] 活动参数恢复为代码默认值 (param_reset_all)
+ *
+ * 只动活动值与硬件, **不动任何分区的存储**: 之后一次 SAVE 会把默认值写进当前
+ * set; 想连存储一起清要用 SELECTOR 选 set + RESET / DEFAULT_DELETE。
+ *
+ * @note 必须补一次 param_flush: param_reset_all 只在 INIT 阶段跑模块 init ——
+ *       IP 侧的 ip_module_init 会把可写参数标脏 (默认值靠 flush 下发), 所以
+ *       不 flush 就是"读回是默认值、寄存器还是旧值"; App 侧的下发由各模块
+ *       init 自己负责 (reset 已清 dirty, 不会重复写)。
+ * @note **必须快照 SELECTOR**: 它的 default_val 是 factory(0), 而 reset 会把所有
+ *       条目刷成默认值 (驱动却不会跟着切) —— 不写回的话恢复默认之后 0x0100 读回 0,
+ *       后续 SAVE / RESET 会被当成"选中出厂分区"直接返回 READONLY。
+ *       DEFAULT 无需处理: param_reset_all 的 INIT 阶段会跑到 sys_module_init,
+ *       从存储重新同步它。
+ * @note BLOB / STRING 为单缓冲, reset 不恢复初始内容 (param_reset_all 既有语义)。
+ */
+static int sys_userset_restore_code(void)
+{
+    /* 快照 SELECTOR: reset 会把它刷成 default_val(=factory), 而驱动不动 */
+    param_value_t sel;
+    int ret = param_read_cache(PID_SYS_USERSET_SELECTOR, &sel);
+    if (ret != PARAM_OK)
+        return ret; /* 未注册 / 未初始化: 原样上抛 */
+
+    ret = param_reset_all(); /* 全部条目回 default_val + 跑模块 init */
+    if (ret != PARAM_OK)
+        return ret;
+
+    /* 写回快照, 守住 "SELECTOR ↔ 驱动" 不变式。注意 param_write_cache 并非
+       "纯缓存写" —— 它走 vtable->write_cache (param_entry_write), 会标脏并
+       notify。SELECTOR 不带 PERSIST, 落盘不受影响; 脏位由随后的 param_flush
+       → app_module_flush 清掉 (MODULE_SYS 无 flush 回调, 不产生介质/硬件写)。 */
+    (void)param_write_cache(PID_SYS_USERSET_SELECTOR, sel);
+
+    ret = param_flush(); /* IP 侧 init 已标脏 → 真正下发硬件 */
+    LOG_I("restore code defaults: ret=%d (set kept at %u)", ret, (unsigned)sel.u32);
+    return ret;
+}
+
+/**
  * @brief 在出厂分区上执行一次落盘操作 (DefaultSave / DefaultDelete 共用)
  *
  * 出厂分区不是 SAVE/RESET 的可操作目标, 所以这里临时把驱动切过去执行,
@@ -308,7 +355,7 @@ static int sys_write_cb(void *ctx, uint32_t param_id, param_value_t value)
     }
 }
 
-/** @brief 命令回调 — 前三个作用于选中 set, 后两个专作用于出厂分区 */
+/** @brief 命令回调 — SAVE/LOAD/RESET/RESTORE_CODE 作用于活动值与选中 set, 后两个专作用于出厂分区 */
 static int sys_exec_cb(void *ctx, uint32_t param_id, param_value_t arg)
 {
     (void)ctx;
@@ -325,6 +372,8 @@ static int sys_exec_cb(void *ctx, uint32_t param_id, param_value_t arg)
         return sys_factory_op(param_save_all);
     case PID_SYS_USERSET_DEFAULT_DELETE:
         return sys_factory_op(param_delete_all);
+    case PID_SYS_USERSET_RESTORE_CODE:
+        return sys_userset_restore_code();
     default:
         return PARAM_ERR_NOT_FOUND;
     }
@@ -346,7 +395,29 @@ static int sys_read_cb(void *ctx, uint32_t param_id, param_value_t *value)
     return PARAM_ERR_NOT_FOUND; /* 其余参数: 回退缓存 */
 }
 
-/** @brief 初始化 — 从 param_boot 同步 DEFAULT, 并给 SELECTOR 填初值 */
+/**
+ * @brief 初始化 — DEFAULT 每次同步; SELECTOR **只在首次**同步
+ *
+ * @details
+ * 两个参数对"有效分区"的语义不同, 不能同一条规则刷:
+ *   - DEFAULT [16.6] = "下次启动加载哪个 set" —— 介质里的 boot index 就是它的
+ *     权威源, 每次 init 都同步;
+ *   - SELECTOR [16.2] = "现在/落盘目标" —— 由 sys_select() 跟随驱动维护,
+ *     与 g_pm.storage 一一对应。
+ *
+ * 若无条件把 boot index 写进 SELECTOR, 运行期就会发生两件事:
+ *   1. 读到错值: 用户把 SELECTOR 切到 set 2 但没改 DEFAULT 时, 下一次
+ *      param_load_all (UserSetLoad / reset_all 都会跑到本回调) 会把
+ *      SELECTOR 改回 boot index, 而驱动仍指向 set 2;
+ *   2. 出厂只读被绕过: SELECTOR=0(驱动在 factory) → LOAD → SELECTOR 被改写成
+ *      boot index(非 0) → 随后的 SAVE 通过只读检查, 把活动值写进出厂分区。
+ *
+ * 首次同步成立的前提: 存储后端 create 阶段返回的驱动就是 boot index 所指分区
+ * (flashdb / iniparser / mkv 的 create 都保证这一点, 空分区回退时还会把 boot
+ * index 改写成 factory)。initialized 标志由 app_module_init / ip_module_init
+ * 在回调**返回之后**才置位, 故这里读到 0 即为首次; param_deinit 会清标志,
+ * 下一次 init 重新同步。
+ */
 static int sys_module_init(void *ctx)
 {
     (void)ctx;
@@ -357,9 +428,12 @@ static int sys_module_init(void *ctx)
 
     /* 缓存先行, 不标脏: 这是"同步状态"而不是"用户修改" */
     (void)param_write_cache(PID_SYS_USERSET_DEFAULT, (param_value_t){ .u32 = idx });
-    (void)param_write_cache(PID_SYS_USERSET_SELECTOR, (param_value_t){ .u32 = idx });
 
-    LOG_I("init: default=%u", idx);
+    bool first = !param_module_is_initialized(MODULE_SYS);
+    if (first)
+        (void)param_write_cache(PID_SYS_USERSET_SELECTOR, (param_value_t){ .u32 = idx });
+
+    LOG_I("init: default=%u, selector=%s", idx, first ? "synced" : "kept");
     return PARAM_OK;
 }
 

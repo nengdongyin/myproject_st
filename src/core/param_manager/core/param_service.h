@@ -76,6 +76,13 @@ extern "C" {
 /** @brief [厂商扩展] 出厂分区清除: 清空出厂分区存储 (不受 SELECTOR 限制) (EXEC)
  *  @note 同上 —— SFNC 无对应特征, 仅供自用。 */
 #define PID_SYS_USERSET_DEFAULT_DELETE  MAKE_PARAM_ID(MODULE_SYS, 0x06)
+/** @brief [厂商扩展] 恢复代码默认值: 活动参数回到 default_val, **不动任何分区存储** (EXEC)
+ *  @note 与 SELECTOR 无关: 不走分区枚举 ("代码默认"不是 set, 没有驱动可切)。
+ *  @note 之后一次 SAVE 会把默认值写进当前 set; 要连存储一起清, 用 SELECTOR 选 set
+ *        + RESET / DEFAULT_DELETE。
+ *  @note 硬件生效由回调内补的 param_flush 保证: ip_module_init 会把 IP 可写参数
+ *        标脏, flush 因此真正下发; App 侧由各模块 init 自己下发。 */
+#define PID_SYS_USERSET_RESTORE_CODE    MAKE_PARAM_ID(MODULE_SYS, 0x07)
 
 /* ================================================================
  *  注册入口

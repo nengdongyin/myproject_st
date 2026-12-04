@@ -38,14 +38,17 @@ static const cmd_map_entry_t g_cmd_map[] = {
      *   WRITE 0x0104 = Reset : 清空选中 set 的存储（不动活动值）
      *   WRITE 0x0105 = DefaultSave  : 活动值 -> 出厂分区（厂商扩展，产线用）
      *   WRITE 0x0106 = DefaultDelete: 清空出厂分区（厂商扩展，售后用）
+     *   WRITE 0x0107 = RestoreCode  : 活动值 -> 代码默认值（厂商扩展，现场复位用）
+     *                  —— 不动任何分区存储；之后一次 Save 才会把默认值写进 set
      *
-     * EXEC 参数 (0x0101/0x0102/0x0104/0x0105/0x0106) 的 4 字节负载
+     * EXEC 参数 (0x0101/0x0102/0x0104/0x0105/0x0106/0x0107) 的 4 字节负载
      * 会被忽略 —— 帧长固定 7 字节，填 00 00 00 00 即可。
      *
      * @note Save/Load/Reset 会读写/擦除外部 NOR（百 ms 量级），回调在协议
      *       接收线程里同步执行 —— 这期间该线程不收新字节，主机要等 ACK。
      * @note SELECTOR 只切驱动不造数据：选中一个从未存过的 set 后直接
-     *       Save 才会创建记录，Load 一个空 set 得到的是各参数默认值。 */
+     *       Save 才会创建记录。Load 只恢复该 set 里**确实存在**的记录，
+     *       其余参数保留当前值；要无条件回到代码默认值请用 RestoreCode。 */
     { 0x0100, PID_SYS_USERSET_SELECTOR },
     { 0x0101, PID_SYS_USERSET_LOAD },
     { 0x0102, PID_SYS_USERSET_SAVE },
@@ -53,6 +56,7 @@ static const cmd_map_entry_t g_cmd_map[] = {
     { 0x0104, PID_SYS_USERSET_RESET },
     { 0x0105, PID_SYS_USERSET_DEFAULT_SAVE },
     { 0x0106, PID_SYS_USERSET_DEFAULT_DELETE },
+    { 0x0107, PID_SYS_USERSET_RESTORE_CODE },
 
     /* 文件传输命令 —— 写这两个地址即触发对应 EXEC 参数:
      *   WRITE 0xF000 → PID_FT_RECV_START (启动 ymodem 接收)

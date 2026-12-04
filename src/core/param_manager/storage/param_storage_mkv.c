@@ -166,6 +166,22 @@ static const param_storage_drv_t *mkv_storage_get_partition(void *ctx, uint8_t i
 
 /* ═══════════════════════════════════════ 公开 API ═══════════════ */
 
+/**
+ * @brief 分区是否不含任何记录
+ *
+ * 全新分区经 mkv_init 格式化后 write_offset 恰为 sector 头长度 (见 mkv.c 的
+ * "全新分区" 分支); 只要有任意一条记录 (含墓碑) 就大于它。
+ *
+ * @note 判空只看"完全无记录": 只残留版本键 (PID_SCHEMA_VER) 的分区会被判为
+ *       非空 —— 那说明该分区在旧固件里曾作为活动分区启动过。要让它重新走
+ *       回退, 先清空它 (协议 0x0100 选中该 set + 0x0104 RESET) 再重启。
+ */
+static bool mkv_part_is_empty(const param_storage_drv_t *drv)
+{
+    const mkv_storage_ctx_t *c = (const mkv_storage_ctx_t *)drv->ctx;
+    return c && c->kv.write_offset == MKV_SEC_HDR_SIZE;
+}
+
 const param_storage_drv_t *param_storage_mkv_create(void)
 {
     param_fal_ensure_init();
@@ -178,7 +194,28 @@ const param_storage_drv_t *param_storage_mkv_create(void)
 
     const param_storage_drv_t *drv = param_storage_mkv_get_driver(target);
     if (!drv)
+    {
         drv = param_storage_mkv_get_driver(param_partition_name(PARAM_PARTITION_FACTORY));
+        return drv;
+    }
+
+    /* 空用户分区 → 回退出厂分区 (与 flashdb / iniparser 的启动选择对称)。
+       缺了这一步, 空用户分区会"看起来正常": 各参数落在代码默认值, 但出厂
+       分区里烧写的标定值永远不会被读到, boot index 也不会被纠正。
+       必须在 param_service_init 写版本键**之前**判定 —— 版本键一落盘, 该
+       分区就不再是空分区了。 */
+    if (boot_index >= PARAM_PARTITION_USER_MIN && boot_index <= PARAM_PARTITION_USER_MAX
+        && mkv_part_is_empty(drv))
+    {
+        const param_storage_drv_t *factory =
+            param_storage_mkv_get_driver(param_partition_name(PARAM_PARTITION_FACTORY));
+        if (factory)
+        {
+            drv = factory;
+            (void)param_boot_index_set(NULL, PARAM_PARTITION_FACTORY);
+        }
+    }
+
     return drv;
 }
 
