@@ -89,9 +89,9 @@ bool ymodem_receiver_reset(ymodem_receiver_parser_t* parser)
     uint32_t saved_error_count = parser->frame_info.current_frame_error_count;
     memset(&parser->frame_info, 0, sizeof(parser->frame_info));
     parser->frame_info.current_frame_error_count = saved_error_count;
-    if ((parser->stage != YMODEM_STAGE_FINISHING) && (parser->stage != YMODEM_STAGE_IDLE)) {
-        parser->stat = YMODEM_RECV_WAIT_HEAD;
-    }
+    /* 帧级复位总是回到 WAIT_HEAD：阶段与字节级解析状态解耦。
+     * 旧实现跳过 FINISHING/IDLE，会让 stat 卡在 WAIT_CRC 把后续帧头当 CRC 吃掉。 */
+    parser->stat = YMODEM_RECV_WAIT_HEAD;
     parser->error = YMODEM_ERROR_NONE;
     return true;
 }
@@ -195,9 +195,38 @@ static bool frame_ack_with_data(ymodem_receiver_parser_t* parser, ymodem_receive
     return true;
 }
 
+/**
+ * @brief 触发用户事件但不产生任何应答（收到 CAN 取消时使用）
+ *
+ * @param parser   解析器实例
+ * @param evt_type 事件类型
+ * @return true 成功
+ * @return false parser 为 NULL
+ */
+static bool frame_event_without_response(ymodem_receiver_parser_t* parser, ymodem_receiver_event_type_t evt_type)
+{
+    if (!parser) {
+        return false;
+    }
+    parser->buffer.tx_buffer_ack_len = 0;
+    frame_user_event_set(parser, evt_type);
+    if (parser->callbacks.event_callback) {
+        parser->callbacks.event_callback(parser, &parser->user_evt, parser->callbacks.event_user_ctx);
+    }
+    return true;
+}
+
 /* ================================================================
  *  文件信息解析
  * ================================================================ */
+
+/** @brief 文件信息帧解析结果（区分“空文件名结束”和“格式非法”） */
+typedef enum
+{
+    YMODEM_FILE_INFO_OK = 0,  /**< 解析成功，file_name/file_total_size 有效 */
+    YMODEM_FILE_INFO_EMPTY,   /**< 文件名为空：发送方的会话结束标志 */
+    YMODEM_FILE_INFO_INVALID, /**< 文件名超长或缺少大小字段：格式非法，应回 NAK */
+} ymodem_file_info_parse_result_e;
 
 /**
  * @brief 从 rx_buffer 的数据区解析文件名和文件大小
@@ -205,15 +234,23 @@ static bool frame_ack_with_data(ymodem_receiver_parser_t* parser, ymodem_receive
  * 格式: filename\0size_decimal_string
  *
  * @param parser 解析器实例
- * @return true 解析成功
- * @return false 解析失败（parser 为 NULL 或格式非法）
+ * @return YMODEM_FILE_INFO_OK      解析成功
+ * @return YMODEM_FILE_INFO_EMPTY   文件名首字节为 '\0'（会话结束标志帧）
+ * @return YMODEM_FILE_INFO_INVALID parser 为 NULL、文件名超长或缺少大小字段
  */
-static bool ymodem_receiver_file_info_parse(ymodem_receiver_parser_t* parser)
+static ymodem_file_info_parse_result_e ymodem_receiver_file_info_parse(ymodem_receiver_parser_t* parser)
 {
     if (!parser) {
-        return false;
+        return YMODEM_FILE_INFO_INVALID;
     }
     uint8_t* data_ptr = &parser->buffer.rx_buffer[YMODEM_DATA_BYTE_INDEX];
+
+    /* 空文件名：会话结束标志帧（发送方整帧零填充） */
+    if (data_ptr[0] == '\0') {
+        parser->file_info.file_name[0] = '\0';
+        parser->file_info.file_total_size = 0;
+        return YMODEM_FILE_INFO_EMPTY;
+    }
 
     /* 解析文件名（直到 '\0'） */
     uint32_t i = 0;
@@ -221,18 +258,35 @@ static bool ymodem_receiver_file_info_parse(ymodem_receiver_parser_t* parser)
         parser->file_info.file_name[i] = data_ptr[i];
         i++;
     }
+    /* 数据区里没有结束符：文件名超长，判为格式非法而不是“会话结束” */
+    if (data_ptr[i] != '\0') {
+        parser->file_info.file_name[sizeof(parser->file_info.file_name) - 1] = '\0';
+        return YMODEM_FILE_INFO_INVALID;
+    }
     parser->file_info.file_name[i] = '\0';
 
     /* 跳过 '\0' 及非数字字符，找到文件大小起始位置 */
     while (i < YMODEM_SOH_DATA_LEN_BYTE && (data_ptr[i] < '0' || data_ptr[i] > '9')) {
         i++;
     }
-    data_ptr[YMODEM_SOH_DATA_LEN_BYTE - 1] = '\0';
-    if (i < YMODEM_SOH_DATA_LEN_BYTE) {
-        parser->file_info.file_total_size = strtoul((char*)&data_ptr[i], NULL, 10);
-        return true;
+    if (i >= YMODEM_SOH_DATA_LEN_BYTE) {
+        return YMODEM_FILE_INFO_INVALID;
     }
-    return false;
+
+    /* 数字串拷到本地缓冲区再解析：不改 rx_buffer 原始字节，
+     * 也不靠改写数据区末尾定界（32 位大小最多 10 位，超过即格式非法） */
+    char size_str[11];
+    uint32_t n = 0;
+    while (i < YMODEM_SOH_DATA_LEN_BYTE && (data_ptr[i] >= '0') && (data_ptr[i] <= '9')) {
+        if (n >= (sizeof(size_str) - 1)) {
+            return YMODEM_FILE_INFO_INVALID;
+        }
+        size_str[n++] = (char)data_ptr[i];
+        i++;
+    }
+    size_str[n] = '\0';
+    parser->file_info.file_total_size = strtoul(size_str, NULL, 10);
+    return YMODEM_FILE_INFO_OK;
 }
 
 /* ================================================================
@@ -280,10 +334,17 @@ static bool  frame_error_response_encode(ymodem_receiver_parser_t* parser)
         }
         break;
     }
-    /* 发送端重发旧帧: 应答 ACK（已丢弃重复数据） */
+    /* 发送端重发旧帧: 数据帧回 ACK；文件信息帧(seq=0) 发送方在等 ACK+C，必须回 ACK+C */
     case YMODEM_ERROR_SENDER_NO_REV_ACK: {
-        parser->buffer.tx_buffer_ack_len = 1;
-        parser->buffer.tx_buffer[0] = YMODEM_ACK;
+        if (parser->frame_info.current_frame_index == 0) {
+            parser->buffer.tx_buffer_ack_len = 2;
+            parser->buffer.tx_buffer[0] = YMODEM_ACK;
+            parser->buffer.tx_buffer[1] = YMODEM_C;
+        }
+        else {
+            parser->buffer.tx_buffer_ack_len = 1;
+            parser->buffer.tx_buffer[0] = YMODEM_ACK;
+        }
         break;
     }
     default:
@@ -331,6 +392,20 @@ static bool frame_error_process(ymodem_receiver_parser_t* parser)
     default:
         return false;
     }
+}
+
+/**
+ * @brief 统一的错误处理入口：计数 + 编码应答
+ *
+ * 阶段分支内部发现的错误（如 FINISHING 收到非 EOT、文件信息帧格式非法）
+ * 也必须走这里，否则重传次数不累加、永远无法升级到 CAN。
+ *
+ * @param parser 解析器实例
+ */
+static void frame_error_handle(ymodem_receiver_parser_t* parser)
+{
+    frame_error_process(parser);
+    frame_error_response_encode(parser);
 }
 
 /* ================================================================
@@ -384,10 +459,10 @@ static void frame_stage_process(ymodem_receiver_parser_t* parser)
      * 分支 2: 正常帧处理（按 stage 分发）
      * ================================================================ */
     else {
-        /* CAN 在任何阶段无条件取消 */
+        /* CAN 在任何阶段无条件取消：取消不应回 ACK，只通知用户 */
         if (parser->frame_info.frame_type == YMODEM_FRAME_TYPE_CAN) {
             parser->stage = YMODEM_STAGE_IDLE;
-            frame_ack_with_data(parser, YMODEM_RECV_EVENT_ERROR);
+            frame_event_without_response(parser, YMODEM_RECV_EVENT_ERROR);
         }
         else {
             switch (parser->stage)
@@ -405,14 +480,33 @@ static void frame_stage_process(ymodem_receiver_parser_t* parser)
              * -------------------------------------------------------- */
             case YMODEM_STAGE_ESTABLISHING: {
                 if ((parser->frame_info.frame_type == YMODEM_FRAME_TYPE_SOH) && (parser->frame_info.current_frame_index == 0)) {
-                    if (ymodem_receiver_file_info_parse(parser) == true) {
+                    switch (ymodem_receiver_file_info_parse(parser)) {
+                    case YMODEM_FILE_INFO_OK: {
                         parser->stage = YMODEM_STAGE_ESTABLISHED;
                         parser->file_info.file_rev_frame_number++;
+                        parser->file_info.file_rev_size = 0;
                         frame_ack_c_with_data(parser, YMODEM_RECV_EVENT_FILE_INFO);
+                        break;
+                    }
+                    /* 发送方一开始就发空文件名包：会话未开始即结束 */
+                    case YMODEM_FILE_INFO_EMPTY: {
+                        parser->stage = YMODEM_STAGE_IDLE;
+                        frame_ack_with_data(parser, YMODEM_RECV_EVENT_TRANSFER_FINISHED);
+                        break;
+                    }
+                    /* 格式非法：按帧错误处理（计数 + NAK），不能静默忽略 */
+                    default: {
+                        parser->error = YMODEM_ERROR_SEQ;
+                        frame_error_handle(parser);
+                        break;
+                    }
                     }
                 }
-                else{
-                    return;
+                else {
+                    /* 非预期帧（EOT / STX seq=0）：不能静默 return，
+                     * 必须走统一错误路径回 NAK 并计数，否则发送方只能重传到超限 */
+                    parser->error = YMODEM_ERROR_SEQ;
+                    frame_error_handle(parser);
                 }
                 break;
             }
@@ -439,8 +533,10 @@ static void frame_stage_process(ymodem_receiver_parser_t* parser)
                     parser->stage = YMODEM_STAGE_FINISHING;
                     frame_nak_without_data(parser);
                 }
-                else{
-                    return;
+                else {
+                    /* 防御：非预期帧同样回 NAK，不再静默 return */
+                    parser->error = YMODEM_ERROR_SEQ;
+                    frame_error_handle(parser);
                 }
                 break;
             }
@@ -464,8 +560,10 @@ static void frame_stage_process(ymodem_receiver_parser_t* parser)
                     parser->stage = YMODEM_STAGE_FINISHING;
                     frame_nak_without_data(parser);
                 }
-                else{
-                    return;
+                else {
+                    /* 防御：非预期帧同样回 NAK，不再静默 return */
+                    parser->error = YMODEM_ERROR_SEQ;
+                    frame_error_handle(parser);
                 }
 
                 break;
@@ -481,8 +579,10 @@ static void frame_stage_process(ymodem_receiver_parser_t* parser)
                     frame_ack_c_with_data(parser, YMODEM_RECV_EVENT_TRANSFER_COMPLETE);
                 }
                 else {
+                    /* 期望第二个 EOT 却收到其他帧：走统一错误路径，
+                     * 保证重传计数累加（旧实现直接 NAK，永不升级到 CAN） */
                     parser->error = YMODEM_ERROR_SEQ;
-                    frame_nak_without_data(parser);
+                    frame_error_handle(parser);
                 }
                 break;
             }
@@ -491,17 +591,38 @@ static void frame_stage_process(ymodem_receiver_parser_t* parser)
              * FINISHED: 等待下一文件信息帧 (SOH, seq=0)
              * 文件名非空 → ESTABLISHED（新文件）
              * 文件名为空 → IDLE（会话结束）
+             * 重复 EOT  → 重发 ACK+C（第二个 EOT 的应答丢了）
              * -------------------------------------------------------- */
             case YMODEM_STAGE_FINISHED: {
                 if ((parser->frame_info.frame_type == YMODEM_FRAME_TYPE_SOH) && (parser->frame_info.current_frame_index == 0)) {
-                    if (ymodem_receiver_file_info_parse(parser) == true) {
+                    switch (ymodem_receiver_file_info_parse(parser)) {
+                    case YMODEM_FILE_INFO_OK: {
                         parser->stage = YMODEM_STAGE_ESTABLISHED;
+                        /* 新文件从 seq=1 的数据帧开始，此处必须递增，
+                         * 否则下一文件首帧被判为 SEQ 错误 */
+                        parser->file_info.file_rev_frame_number++;
+                        parser->file_info.file_rev_size = 0;
                         frame_ack_c_with_data(parser, YMODEM_RECV_EVENT_FILE_INFO);
+                        break;
                     }
-                    else {
+                    /* 文件名为空：发送方的会话结束标志 */
+                    case YMODEM_FILE_INFO_EMPTY: {
                         parser->stage = YMODEM_STAGE_IDLE;
-                        frame_ack_with_data(parser,YMODEM_RECV_EVENT_TRANSFER_FINISHED);
+                        frame_ack_with_data(parser, YMODEM_RECV_EVENT_TRANSFER_FINISHED);
+                        break;
                     }
+                    /* 格式非法：NAK + 计数，不能当会话结束 */
+                    default: {
+                        parser->error = YMODEM_ERROR_SEQ;
+                        frame_error_handle(parser);
+                        break;
+                    }
+                    }
+                }
+                else if (parser->frame_info.frame_type == YMODEM_FRAME_TYPE_EOT) {
+                    /* 第二个 EOT 的 ACK+C 丢失后发送方会重发 EOT：重发 ACK+C，
+                     * 不能回 NAK，否则形成 EOT/NAK 往返直至 CAN 中止整个会话 */
+                    frame_ack_c_without_data(parser);
                 }
                 else {
                     frame_nak_without_data(parser);
@@ -618,6 +739,8 @@ ymodem_error_e ymodem_receiver_parse(ymodem_receiver_parser_t* parser, const uin
         if (parser->frame_info.current_frame_rev_len >= parser->buffer.rx_buffer_len) {
             parser->error = YMODEM_ERROR_CRC;
             frame_stage_process(parser);
+            /* 本字节已按溢出处理，不能再落入下面的 switch 写 rx_buffer */
+            continue;
         }
 
         /* ---- 字节级状态机 ---- */
@@ -662,6 +785,7 @@ ymodem_error_e ymodem_receiver_parse(ymodem_receiver_parser_t* parser, const uin
                 parser->error = YMODEM_ERROR_NONE;
                 parser->frame_info.frame_type = YMODEM_FRAME_TYPE_EOT;
                 parser->stat = YMODEM_RECV_WAIT_HEAD;
+                parser->process.last_time_ms = system_get_time_ms();
                 frame_stage_process(parser);
             }
             /* CAN: 第一个 CAN 字节，进入 WAIT_CAN_2 */
@@ -788,19 +912,37 @@ bool ymodem_receiver_poll(ymodem_receiver_parser_t* parser)
     }
     parser->process.last_time_ms = now;
 
-    /* ESTABLISHING 握手超时 → 重发 'C' */
-    if (parser->stage == YMODEM_STAGE_ESTABLISHING) {
-        if (parser->process.is_handshake_active == false) {
-            parser->error = YMODEM_ERROR_HANDSHAKE_NACK;
-            frame_stage_process(parser);
-            return false;
-        }
-    }
-    /* 帧接收超时 → NAK */
+    /* 帧接收中途超时 → NAK
+     * 优先于握手重发: 已收到半个帧头时不属于握手问题，必须走 NAK 路径 */
     if (parser->frame_info.frame_is_start == true) {
         parser->frame_info.frame_is_start = false;
         parser->error = YMODEM_ERROR_TIME_OUT;
         frame_stage_process(parser);
+        return true;
+    }
+    /* ESTABLISHING 握手超时 → 重发 'C'（已经发出应答，返回 true 与文档一致） */
+    if ((parser->stage == YMODEM_STAGE_ESTABLISHING)
+        && (parser->process.is_handshake_active == false)) {
+        parser->error = YMODEM_ERROR_HANDSHAKE_NACK;
+        frame_stage_process(parser);
+        return true;
+    }
+    /* FINISHED 阶段：已应答第二个 EOT，在等下一文件信息帧。
+     * ACK+C 里的 'C' 一旦丢失，发送方会停在 ESTABLISHING 等 C、本端停在 FINISHED 等 SOH，
+     * 双方互等；这里超时重发 ACK+C 把链路拉回正常流程（重试预算复用 handshake_count）。 */
+    if (parser->stage == YMODEM_STAGE_FINISHED) {
+        parser->process.handshake_count++;
+        if (parser->process.handshake_count > YMODEM_RETRANSMISSION_MAX_COUNT) {
+            /* 对端长时间不再开新文件：发 CAN 结束会话 */
+            parser->stage = YMODEM_STAGE_IDLE;
+            parser->error = YMODEM_ERROR_RETRANSMISSION_COUNT_MAX;
+            frame_stage_process(parser);
+            return true;
+        }
+        frame_ack_c_without_data(parser);
+        if (parser->callbacks.send_response) {
+            parser->callbacks.send_response(parser, parser->callbacks.send_response_user_ctx);
+        }
         return true;
     }
     return false;
@@ -821,9 +963,9 @@ bool ymodem_receiver_start(ymodem_receiver_parser_t* parser)
     parser->stage = YMODEM_STAGE_ESTABLISHING;
     parser->process.last_time_ms = system_get_time_ms();
         
-    /* 设置握手错误，让 frame_stage_process 处理重发逻辑 */
+    /* 立即发送首个 'C'（与头文件契约一致，不再等第一次 poll 超时） */
     parser->error = YMODEM_ERROR_HANDSHAKE_NACK;
-    //frame_stage_process(parser);
-   
+    frame_stage_process(parser);
+
     return true;
 }

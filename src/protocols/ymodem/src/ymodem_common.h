@@ -119,7 +119,7 @@ typedef enum
     YMODEM_ERROR_SEQ,                         /**< 序号不匹配 */
     YMODEM_ERROR_HANDSHAKE_NACK,              /**< 握手阶段收到非预期应答 */
     YMODEM_ERROR_RETRANSMISSION_COUNT_MAX,    /**< 重传次数达到上限 */
-    YMODEM_ERROR_SENDER_NO_REV_ACK,           /**< 发送端未收到 ACK（重传帧场景） */
+    YMODEM_ERROR_SENDER_NO_REV_ACK,           /**< 重传帧场景（已丢弃重复数据，需再应答：数据帧 ACK / 文件信息帧 ACK+C） */
     YMODEM_ERROR_RESEND,                      /**< 请求重传当前帧 */
     YMODEM_ERROR_CAN,                         /**< 收到 CAN 取消序列 */
 } ymodem_error_e;

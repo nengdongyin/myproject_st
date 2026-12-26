@@ -1,0 +1,15 @@
+{
+  // IntelliSense 直接吃 CMake 生成的 compile_commands.json (CMakeLists.txt 里
+  // set(CMAKE_EXPORT_COMPILE_COMMANDS ON)), 因此这里不再重复 50 条 -I 路径。
+  // 前提: 至少配置过一次 (build.bat 或 tasks.json 的 "pc_tests: configure")。
+  "configurations": [
+    {
+      "name": "pc_tests (ucrt64 gcc)",
+      "compileCommands": "${workspaceFolder}/build/compile_commands.json",
+      "includePath": ["${workspaceFolder}/../**"],
+      "cStandard": "c17",
+      "intelliSenseMode": "windows-gcc-x64"
+    }
+  ],
+  "version": 4
+}

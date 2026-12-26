@@ -114,7 +114,7 @@ typedef enum {
     YMODEM_RECV_EVENT_DATA_PACKET,        /**< 收到数据包，用户应将数据写入文件 */
     YMODEM_RECV_EVENT_TRANSFER_COMPLETE,  /**< 当前文件传输完成，用户应关闭文件 */
     YMODEM_RECV_EVENT_TRANSFER_FINISHED,  /**< 会话结束，解析器回到 IDLE */
-    YMODEM_RECV_EVENT_ERROR,              /**< 传输错误/取消 */
+    YMODEM_RECV_EVENT_ERROR,              /**< 传输错误/取消（收到 CAN 时也发这个，不产生应答） */
 } ymodem_receiver_event_type_t;
 
 /** @brief 接收器事件详情 */
@@ -123,8 +123,8 @@ struct ymodem_receiver_event {
     const char*   file_name;                /**< 文件名（FILE_INFO 有效） */
     uint32_t      file_size;                /**< 文件总大小（FILE_INFO 有效） */
     const uint8_t* data;                    /**< 数据指针（DATA_PACKET 有效，回调返回前有效） */
-    uint32_t      data_seq;                 /**< 数据包序号（DATA_PACKET 有效） */
-    uint32_t      data_len;                 /**< 数据有效长度（DATA_PACKET 有效） */
+    uint32_t      data_seq;                 /**< 数据包序号（DATA_PACKET 有效，等于帧头序号：文件信息帧 0，首数据帧 1） */
+    uint32_t      data_len;                 /**< 数据有效长度（DATA_PACKET 有效，已按文件剩余字节截断） */
     uint32_t      total_received;           /**< 累计已接收字节数 */
 };
 
@@ -194,10 +194,16 @@ ymodem_error_e ymodem_receiver_parse(ymodem_receiver_parser_t* parser, const uin
 /**
  * @brief Ymodem 接收器超时轮询
  *
- * 需在主循环中定期调用。检测帧接收超时和握手超时。
+ * 需在主循环中定期调用。检测帧接收超时和握手超时：
+ * - 帧接收中途超时（frame_is_start）→ 回 NAK
+ * - ESTABLISHING 握手超时 → 重发 'C'
+ * - FINISHED 等下一文件超时 → 重发 ACK+C（避免发送方等 C、本端等 SOH 互等）
+ *
+ * 两者优先级：已收到半个帧时先按帧超时处理（NAK），不当作握手问题。
+ * FINISHED 的重发次数超过 YMODEM_RETRANSMISSION_MAX_COUNT 后发 CAN 并回到 IDLE。
  *
  * @param parser 解析器实例
- * @return true  触发了超时处理（发送了 NAK 或重发了 'C'）
+ * @return true  触发了超时处理（已发送 NAK / 'C' / ACK+C / CAN）
  * @return false 未超时、IDLE 状态或 parser 为 NULL
  */
 bool ymodem_receiver_poll(ymodem_receiver_parser_t* parser);
@@ -205,7 +211,8 @@ bool ymodem_receiver_poll(ymodem_receiver_parser_t* parser);
 /**
  * @brief 启动 Ymodem 接收器
  *
- * 发送初始 'C' 字符进入 ESTABLISHING 阶段。
+ * 立即构造并发送首个 'C' 字符（同步调用 send_response 回调）进入 ESTABLISHING 阶段，
+ * 无需再等第一次 poll 超时。
  *
  * @param parser 解析器实例
  * @return true  启动成功

@@ -1,0 +1,61 @@
+{
+  // 两条配置覆盖全部场景:
+  //   "all suites"  —— 不带参数, 依次跑 15 个套件并打总表 (等价旧行为)
+  //   "one suite"   —— 从下拉框选一个套件, 传给 pc_test_runner --suite <name>
+  // 套件数量变了只需要改下面的 options 列表, 不需要新增配置。
+  //
+  // 前提: 系统环境变量 PC_TEST_TOOLCHAIN_BIN 指向含有 gdb.exe 的工具链 bin 目录
+  //       (如 C:\msys64\ucrt64\bin)。本文件不写死绝对路径, 详见 README “环境准备”。
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "PC Tests: all suites",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build/bin/pc_test_runner.exe",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "stopAtEntry": false,
+      "miDebuggerPath": "${env:PC_TEST_TOOLCHAIN_BIN}/gdb.exe",
+      "MIMode": "gdb",
+      "preLaunchTask": "pc_tests: build"
+    },
+    {
+      "name": "PC Tests: one suite",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build/bin/pc_test_runner.exe",
+      "args": ["--suite", "${input:suite}"],
+      "cwd": "${workspaceFolder}",
+      "stopAtEntry": false,
+      "miDebuggerPath": "${env:PC_TEST_TOOLCHAIN_BIN}/gdb.exe",
+      "MIMode": "gdb",
+      "preLaunchTask": "pc_tests: build"
+    }
+  ],
+  "inputs": [
+    {
+      "id": "suite",
+      "type": "pickString",
+      "description": "选择要调试的套件 (对应 TEST_SUITE_DEFINE 的名字)",
+      "options": [
+        "param_manager",
+        "ymodem_common",
+        "ymodem_sender",
+        "ymodem_receiver",
+        "protocol_chain",
+        "imperx",
+        "camyu",
+        "vsc_lite",
+        "vfs_bdev",
+        "rawflash",
+        "vfs_core",
+        "vfs_format",
+        "mkv",
+        "file_transfer",
+        "shell_parse"
+      ],
+      "default": "param_manager"
+    }
+  ]
+}

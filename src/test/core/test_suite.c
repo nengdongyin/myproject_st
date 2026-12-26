@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 #include "unity_internals.h"
 #include "test_suite.h"
 
@@ -23,6 +24,53 @@ void test_suite_add(const test_suite_t *suite)
         g_registry[g_registry_count++] = suite;
 }
 
+int test_suite_count(void)
+{
+    return g_registry_count;
+}
+
+const char *test_suite_name(int idx)
+{
+    if (idx < 0 || idx >= g_registry_count)
+        return NULL;
+    return g_registry[idx]->name;
+}
+
+const test_suite_t *test_suite_find(const char *name)
+{
+    if (!name)
+        return NULL;
+    for (int i = 0; i < g_registry_count; i++) {
+        if (strcmp(g_registry[i]->name, name) == 0)
+            return g_registry[i];
+    }
+    return NULL;
+}
+
+/* 跑一个套件: 先挂 g_active_suite (供 setUp/tearDown 转发), 再记下 Unity 计数 */
+static int suite_execute(const test_suite_t *s, int index, int count, int *out_total)
+{
+    g_active_suite = (test_suite_t *)s;
+    SUITE_PRINT("\n=== Suite [%d/%d]: %s ===\n", index + 1, count, s->name);
+    int failed = s->run();
+    if (out_total)
+        *out_total = Unity.NumberOfTests;
+    return failed;
+}
+
+int test_suite_run_named(const char *name)
+{
+    const test_suite_t *s = test_suite_find(name);
+    if (!s)
+        return -1;
+
+    int total = 0;
+    int failed = suite_execute(s, 0, 1, &total);
+    SUITE_PRINT("\n  %-20s %4d passed  %2d failed  [%s]\n",
+                s->name, total - failed, failed, failed ? "FAIL" : " OK ");
+    return failed;
+}
+
 int test_suite_run_all(void)
 {
     int total_failures = 0;
@@ -31,13 +79,12 @@ int test_suite_run_all(void)
 
     for (int i = 0; i < count; i++) {
         const test_suite_t *s = g_registry[i];
-        g_active_suite = (test_suite_t *)s;
-        SUITE_PRINT("\n=== Suite [%d/%d]: %s ===\n", i + 1, count, s->name);
-        int failed = s->run();
+        int total = 0;
+        int failed = suite_execute(s, i, count, &total);
         if (failed > 0) total_failures += failed;
 
         results[i].name     = s->name;
-        results[i].total    = Unity.NumberOfTests;
+        results[i].total    = total;
         results[i].failures = failed;
     }
 

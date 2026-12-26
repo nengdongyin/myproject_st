@@ -1,0 +1,30 @@
+{
+  // 只有两条 task, 且都不直接调 cmake —— 而是转给 build.bat。
+  // 原因: 工具链查找 (PC_TEST_TOOLCHAIN_BIN -> PATH -> %MSYS2_ROOT%\ucrt64\bin
+  //       -> C:\msys64\ucrt64\bin 兜底) 只在 build.bat 里实现了一份;
+  //       任务里再写一遍就会出现 "cmake 不是内部或外部命令" 这类漂移。
+  // 套件数量与 task 数量无关: 选哪个套件去调试由 launch.json 的下拉框决定。
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "pc_tests: build",
+      "type": "shell",
+      "command": "cmd",
+      "args": ["/c", "${workspaceFolder}\\build.bat"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "build", "isDefault": true },
+      "presentation": { "reveal": "always", "panel": "dedicated" },
+      "problemMatcher": "$gcc"
+    },
+    {
+      "label": "pc_tests: build + run",
+      "type": "shell",
+      "command": "cmd",
+      "args": ["/c", "${workspaceFolder}\\build.bat", "run"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "test", "isDefault": true },
+      "presentation": { "reveal": "always", "panel": "dedicated" },
+      "problemMatcher": []
+    }
+  ]
+}

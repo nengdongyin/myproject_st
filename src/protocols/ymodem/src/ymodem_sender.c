@@ -95,9 +95,9 @@ void ymodem_sender_reset(ymodem_sender_t* send)
     memset(&send->frame_info, 0, sizeof(send->frame_info));
     send->frame_info.current_frame_error_count = saved_error_count;
     send->error = YMODEM_ERROR_NONE;
-    if (send->stage != YMODEM_STAGE_FINISHING) {
-        send->stat = YMODEM_SENDER_WAIT_ACK;
-    }
+    /* 帧级复位后每帧都重新从“等 ACK”开始（FINISHING 也不例外，
+     * 不再按阶段分叉出两种语义） */
+    send->stat = YMODEM_SENDER_WAIT_ACK;
 }
 
 /* ================================================================
@@ -124,6 +124,10 @@ static void build_data_packet(ymodem_sender_t* send) {
 
     /* 数据有效长度：由用户回调填充，为 0 则使用全容量 */
     if (send->frame_info.current_frame_data_active_len == 0) {
+        send->frame_info.current_frame_data_active_len = send->frame_info.current_frame_data_len;
+    }
+    /* 防御：有效长度不得超过数据区容量，否则下面的 padding_len 会无符号下溢 */
+    if (send->frame_info.current_frame_data_active_len > send->frame_info.current_frame_data_len) {
         send->frame_info.current_frame_data_active_len = send->frame_info.current_frame_data_len;
     }
     /* 尾部填充 0x1A (SUB) */
@@ -169,8 +173,11 @@ static bool ymodem_sender_file_info_pack(ymodem_sender_t* send)
         (unsigned long)send->file_info.file_total_size);
     size_t size_len = strlen(size_str);
 
-    /* 文件名长度不能超过 SOH 数据区 - 1（'\0'） - 大小字符串长度 */
-    size_t max_name = YMODEM_SOH_DATA_LEN_BYTE - 1 - size_len;
+    /* 文件名长度上限：数据区 - 文件名后的 '\0' - 大小串 - 大小串后的 '\0' */
+    if (size_len + 2 > YMODEM_SOH_DATA_LEN_BYTE) {
+        return false;
+    }
+    size_t max_name = YMODEM_SOH_DATA_LEN_BYTE - 2 - size_len;
     if (name_len > max_name) {
         name_len = max_name;
     }
@@ -179,6 +186,8 @@ static bool ymodem_sender_file_info_pack(ymodem_sender_t* send)
     }
     send->buffer.tx_buffer[YMODEM_DATA_BYTE_INDEX + name_len] = 0;
     memcpy(&send->buffer.tx_buffer[YMODEM_DATA_BYTE_INDEX + name_len + 1], size_str, size_len);
+    /* 大小串后必须补 '\0'：否则最长文件名时最后一个数字正好落在 data[127] */
+    send->buffer.tx_buffer[YMODEM_DATA_BYTE_INDEX + name_len + 1 + size_len] = 0;
 
     send->frame_info.current_frame_data_active_len = send->frame_info.current_frame_data_len;
     return true;
@@ -202,7 +211,9 @@ static bool frame_user_event_callback(ymodem_sender_t* send, ymodem_sender_event
     send->user_evt.file_index = send->file_info.file_index;
     send->user_evt.file_name = send->file_info.file_name;
     send->user_evt.file_size = send->file_info.file_total_size;
-    send->user_evt.data_seq  = send->file_info.file_send_frame_number > 1 ? send->file_info.file_send_frame_number-1 : 0; 
+    /* 每帧都清零，避免上一帧/上一文件的小长度残留到本帧 */
+    send->user_evt.data_len = 0;
+    send->user_evt.data_seq  = send->file_info.file_send_frame_number; 
     
 
     if (send->callbacks.send_event_callback != NULL) {
@@ -231,7 +242,13 @@ static bool frame_build_with_data(ymodem_sender_t* send, ymodem_sender_event_typ
     {
     /* ---- 文件信息帧 (seq=0, SOH) ---- */
     case YMODEM_SENDER_EVENT_FILE_INFO: {
+        uint32_t size_before = send->file_info.file_total_size;
         frame_user_event_callback(send, evt_type);
+        /* 用户在回调里改 event->file_size 同样生效；
+         * 没改则保留（兼容直接写 file_info.file_total_size 的用法） */
+        if (send->user_evt.file_size != size_before) {
+            send->file_info.file_total_size = send->user_evt.file_size;
+        }
         send->frame_info.frame_type = YMODEM_FRAME_TYPE_SOH;
         send->frame_info.current_frame_total_len = YMODEM_SOH_FRAME_LEN_BYTE;
         send->frame_info.current_frame_data_len = YMODEM_SOH_DATA_LEN_BYTE;
@@ -260,6 +277,11 @@ static bool frame_build_with_data(ymodem_sender_t* send, ymodem_sender_event_typ
         frame_user_event_callback(send, evt_type);
         send->frame_info.current_frame_data_active_len = send->user_evt.data_len;
         if (send->frame_info.current_frame_data_active_len == 0) {
+            send->frame_info.current_frame_data_active_len = send->frame_info.current_frame_data_len;
+        }
+        else if (send->frame_info.current_frame_data_active_len > send->frame_info.current_frame_data_len) {
+            /* 事件里给的 data_len 超过帧容量：截断到容量，避免
+             * build_data_packet() 里 padding_len 下溢导致 memset 越界 */
             send->frame_info.current_frame_data_active_len = send->frame_info.current_frame_data_len;
         }
         build_data_packet(send);
@@ -472,17 +494,16 @@ static void frame_stage_process(ymodem_sender_t* send)
          * ABORTED: 取消后的重启 — 收到 'C' 后询问用户下一文件
          * ------------------------------------------------------------ */
         case YMODEM_STAGE_ABORTED: {
+            /* 与 ESTABLISHING 一致：重置帧号/已发字节，重发文件信息帧后
+             * 必须回到 ESTABLISHED 等接收方的 ACK+C，不能直接进 TRANSFERRING */
+            send->file_info.file_send_frame_number = 0;
+            send->file_info.file_send_size = 0;
             if (frame_build_with_data(send, YMODEM_SENDER_EVENT_FILE_INFO) == false) {
                 send->stage = YMODEM_STAGE_IDLE;
                 frame_user_event_callback(send, YMODEM_SENDER_EVENT_ERROR);
                 break;
             }
-            if (send->file_info.file_total_size > 0) {
-                send->stage = YMODEM_STAGE_TRANSFERRING;
-            }
-            else {
-                send->stage = YMODEM_STAGE_FINISHING;
-            }
+            send->stage = YMODEM_STAGE_ESTABLISHED;
             break;
         }
 
@@ -497,7 +518,11 @@ static void frame_stage_process(ymodem_sender_t* send)
     else {
         frame_error_process(send);
     }
+    /* reset() 会把 send->error 清零，但调用方（parse/poll）需要本次处理结果：
+     * 先存下错误码，复位完再回填，不要用复位函数吞掉返回码 */
+    ymodem_error_e handled = send->error;
     ymodem_sender_reset(send);
+    send->error = handled;
 }
 
 /* ================================================================
@@ -577,7 +602,6 @@ ymodem_error_e ymodem_sender_parse(ymodem_sender_t* send, const uint8_t* data, u
 
         /* ---- CAN 两字节序列检测（与 stage 无关） ---- */
         if (byte == YMODEM_CAN) {
-            acknowledged = true;
             if (send->stat == YMODEM_SENDER_WAIT_CAN_2) {
                 send->error = YMODEM_ERROR_CAN;
                 frame_stage_process(send);
@@ -589,6 +613,11 @@ ymodem_error_e ymodem_sender_parse(ymodem_sender_t* send, const uint8_t* data, u
         }
         /* ---- 非 CAN 字节：按 stage 分发 ---- */
         else {
+            /* 上一字节是孤立的 CAN（噪声）：恢复响应解析状态，
+             * 否则后续 ACK+C 会被当成无效字节吃掉 */
+            if (send->stat == YMODEM_SENDER_WAIT_CAN_2) {
+                send->stat = YMODEM_SENDER_WAIT_ACK;
+            }
             switch (send->stage)
             {
             /* ESTABLISHING: 只接受 'C' */
@@ -729,6 +758,11 @@ bool ymodem_sender_poll(ymodem_sender_t* send)
         return false;
     }
     send->process.last_time_ms = now;
+    /* ESTABLISHING 只是等接收方的 'C'，本端还没发出任何帧：
+     * 超时不能计入帧重传次数，否则会被误判为传输失败并发出 CAN */
+    if (send->stage == YMODEM_STAGE_ESTABLISHING) {
+        return false;
+    }
     send->error = YMODEM_ERROR_TIME_OUT;
     frame_stage_process(send);
     return true;
@@ -740,11 +774,14 @@ bool ymodem_sender_start(ymodem_sender_t* send)
         return false;
     }
     send->stage = YMODEM_STAGE_ESTABLISHING;
+    send->stat = YMODEM_SENDER_WAIT_C;
     memset(&send->process, 0, sizeof(send->process));
     memset(&send->file_info, 0, sizeof(send->file_info));
     memset(&send->frame_info, 0, sizeof(send->frame_info));   
     send->error = YMODEM_ERROR_NONE;
     send->buffer.tx_buffer_active_len = 0;
+    /* 时间基准必须重置，否则（process 刚被清零）首次 poll 会立即判超时 */
+    send->process.last_time_ms = system_get_time_ms();
     return true;
 }
 

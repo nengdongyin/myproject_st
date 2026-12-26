@@ -210,11 +210,14 @@ void test_start_returns_true_on_success(void)
     TEST_ASSERT_TRUE(ret);
 }
 
-void test_start_sets_establishing_no_response(void)
+void test_start_sends_initial_C(void)
 {
+    /* start() 必须立即发出首个 'C'，而不是等第一次 poll 超时 */
     ymodem_receiver_start(&parser);
     TEST_ASSERT_EQUAL(YMODEM_STAGE_ESTABLISHING, parser.stage);
-    TEST_ASSERT_FALSE(mock_response_sent);
+    TEST_ASSERT(mock_response_sent);
+    TEST_ASSERT_EQUAL(1, parser.buffer.tx_buffer_ack_len);
+    TEST_ASSERT_EQUAL(YMODEM_C, parser.buffer.tx_buffer[0]);
 }
 
 void test_poll_response_is_C_byte(void)
@@ -465,9 +468,11 @@ void test_prev_seq_recognized_as_resend(void)
         (const uint8_t *)"f.bin\000"   "100", 11);
     ymodem_receiver_parse(&parser, frame, sizeof(frame));
 
-    /* resend acknowledged with ACK */
+    /* 重传的文件信息帧(seq=0): 发送方在等 ACK+C，必须回 ACK+C */
     TEST_ASSERT(mock_response_sent);
+    TEST_ASSERT_EQUAL(2, parser.buffer.tx_buffer_ack_len);
     TEST_ASSERT_EQUAL(YMODEM_ACK, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT_EQUAL(YMODEM_C, parser.buffer.tx_buffer[1]);
 }
 
 /* ================================================================ */
@@ -1104,6 +1109,392 @@ void test_finished_state_sends_nak_for_non_file_info(void)
 }
 
 /* ================================================================ */
+/*  Category: 缺陷回归（多文件 / 重传 / 超时 / 边界）                  */
+/* ================================================================ */
+
+/* 辅助：把一个 128 字节的文件传完，停在 FINISHED 阶段 */
+static void regress_finish_one_file(void)
+{
+    uint8_t frame[YMODEM_SOH_FRAME_LEN_BYTE];
+    uint8_t eot = YMODEM_EOT;
+
+    ymodem_receiver_start(&parser);
+    build_valid_soh_frame(frame, 0, (const uint8_t *)"f1.bin\000" "128", 11);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+    build_valid_soh_frame(frame, 1, NULL, 0);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+    ymodem_receiver_parse(&parser, &eot, 1);
+    ymodem_receiver_parse(&parser, &eot, 1);
+}
+
+/* 回归: FINISHED 收到下一文件信息帧后必须递增 file_rev_frame_number，
+ * 否则下一文件首数据帧 seq=1 会被判为 SEQ 错误、持续 NAK 直到重传超限 */
+void test_regression_finished_increments_frame_number_for_next_file(void)
+{
+    uint8_t frame[YMODEM_SOH_FRAME_LEN_BYTE];
+
+    regress_finish_one_file();
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_FINISHED, parser.stage);
+
+    /* 第二文件信息帧 */
+    build_valid_soh_frame(frame, 0, (const uint8_t *)"f2.bin\000" "64", 10);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_ESTABLISHED, parser.stage);
+    TEST_ASSERT_EQUAL(1, parser.file_info.file_rev_frame_number);
+    TEST_ASSERT_EQUAL(0, parser.file_info.file_rev_size);
+    TEST_ASSERT_EQUAL(64, parser.file_info.file_total_size);
+    TEST_ASSERT_EQUAL(YMODEM_ACK, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT_EQUAL(YMODEM_C, parser.buffer.tx_buffer[1]);
+
+    /* 第二文件首数据帧 seq=1 必须被 ACK（旧实现回 NAK） */
+    mock_response_sent = false;
+    mock_event_called = false;
+    build_valid_soh_frame(frame, 1, NULL, 0);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+
+    TEST_ASSERT(mock_response_sent);
+    TEST_ASSERT_EQUAL(1, parser.buffer.tx_buffer_ack_len);
+    TEST_ASSERT_EQUAL(YMODEM_ACK, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT(mock_event_called);
+    TEST_ASSERT_EQUAL(YMODEM_RECV_EVENT_DATA_PACKET, mock_last_event_type);
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_TRANSFERRING, parser.stage);
+    TEST_ASSERT_EQUAL(2, parser.file_info.file_rev_frame_number);
+    /* 末帧数据量按文件剩余字节截断 */
+    TEST_ASSERT_EQUAL(64, parser.file_info.file_rev_size);
+}
+
+/* 回归: 两个文件连续传完，第二个文件也能正常收尾 */
+void test_regression_second_file_completes(void)
+{
+    uint8_t frame[YMODEM_SOH_FRAME_LEN_BYTE];
+    uint8_t eot = YMODEM_EOT;
+
+    regress_finish_one_file();
+
+    build_valid_soh_frame(frame, 0, (const uint8_t *)"f2.bin\000" "64", 10);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+    build_valid_soh_frame(frame, 1, NULL, 0);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+    ymodem_receiver_parse(&parser, &eot, 1);
+    mock_event_called = false;
+    ymodem_receiver_parse(&parser, &eot, 1);
+
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_FINISHED, parser.stage);
+    TEST_ASSERT(mock_event_called);
+    TEST_ASSERT_EQUAL(YMODEM_RECV_EVENT_TRANSFER_COMPLETE, mock_last_event_type);
+    TEST_ASSERT_EQUAL(64, parser.file_info.file_rev_size);
+}
+
+/* 回归: 第二个 EOT 的 ACK+C 丢失后，发送方重发 EOT 应再回 ACK+C（不能回 NAK） */
+void test_regression_finished_duplicate_eot_replies_ack_c(void)
+{
+    uint8_t eot = YMODEM_EOT;
+
+    regress_finish_one_file();
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_FINISHED, parser.stage);
+
+    mock_response_sent = false;
+    ymodem_receiver_parse(&parser, &eot, 1);
+
+    TEST_ASSERT(mock_response_sent);
+    TEST_ASSERT_EQUAL(2, parser.buffer.tx_buffer_ack_len);
+    TEST_ASSERT_EQUAL(YMODEM_ACK, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT_EQUAL(YMODEM_C, parser.buffer.tx_buffer[1]);
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_FINISHED, parser.stage);
+}
+
+/* 回归: 重传数据帧只回 ACK，重传文件信息帧必须回 ACK+C */
+void test_regression_resend_data_frame_replies_ack_only(void)
+{
+    uint8_t frame[YMODEM_SOH_FRAME_LEN_BYTE];
+
+    ymodem_receiver_start(&parser);
+    build_valid_soh_frame(frame, 0, (const uint8_t *)"f1.bin\000" "128", 11);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+    build_valid_soh_frame(frame, 1, NULL, 0);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_TRANSFERRING, parser.stage);
+
+    /* 重传上一数据帧 seq=1（期望 2）→ 只回 ACK */
+    mock_response_sent = false;
+    mock_event_called = false;
+    build_valid_soh_frame(frame, 1, NULL, 0);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+
+    TEST_ASSERT(mock_response_sent);
+    TEST_ASSERT_EQUAL(1, parser.buffer.tx_buffer_ack_len);
+    TEST_ASSERT_EQUAL(YMODEM_ACK, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT_FALSE(mock_event_called);
+}
+
+/* 回归: FINISHING 收到非 EOT 必须计入重传次数，且不能卡死字节级状态机 */
+void test_regression_finishing_non_eot_counts_and_recovers(void)
+{
+    uint8_t frame[YMODEM_SOH_FRAME_LEN_BYTE];
+    uint8_t eot = YMODEM_EOT;
+
+    ymodem_receiver_start(&parser);
+    build_valid_soh_frame(frame, 0, (const uint8_t *)"f1.bin\000" "128", 11);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+    build_valid_soh_frame(frame, 1, NULL, 0);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+    ymodem_receiver_parse(&parser, &eot, 1);
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_FINISHING, parser.stage);
+
+    /* 非 EOT 帧 → NAK 且重传计数累加 */
+    mock_response_sent = false;
+    build_valid_soh_frame(frame, 2, NULL, 0);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+    TEST_ASSERT_EQUAL(YMODEM_NAK, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT_EQUAL(1, parser.frame_info.current_frame_error_count);
+
+    /* 关键: stat 不能停在 WAIT_CRC，否则后续帧头会被当 CRC 字节吃掉 */
+    mock_response_sent = false;
+    mock_event_called = false;
+    ymodem_receiver_parse(&parser, &eot, 1);
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_FINISHED, parser.stage);
+    TEST_ASSERT(mock_event_called);
+    TEST_ASSERT_EQUAL(YMODEM_RECV_EVENT_TRANSFER_COMPLETE, mock_last_event_type);
+}
+
+/* 回归: FINISHING 反复收到非 EOT 时最终必须升级到 CAN 并回到 IDLE */
+void test_regression_finishing_repeated_error_escalates_to_can(void)
+{
+    uint8_t frame[YMODEM_SOH_FRAME_LEN_BYTE];
+    uint8_t eot = YMODEM_EOT;
+
+    ymodem_receiver_start(&parser);
+    build_valid_soh_frame(frame, 0, (const uint8_t *)"f1.bin\000" "128", 11);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+    build_valid_soh_frame(frame, 1, NULL, 0);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+    ymodem_receiver_parse(&parser, &eot, 1);
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_FINISHING, parser.stage);
+
+    mock_event_called = false;
+    for (int i = 0; i <= (int)YMODEM_RETRANSMISSION_MAX_COUNT; i++) {
+        build_valid_soh_frame(frame, 2, NULL, 0);
+        ymodem_receiver_parse(&parser, frame, sizeof(frame));
+    }
+
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_IDLE, parser.stage);
+    TEST_ASSERT_EQUAL(YMODEM_CAN, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT(mock_event_called);
+    TEST_ASSERT_EQUAL(YMODEM_RECV_EVENT_ERROR, mock_last_event_type);
+}
+
+/* 回归: 收到 CAN 取消不应回 ACK，只需通知用户并回到 IDLE */
+void test_regression_can_cancel_sends_no_response(void)
+{
+    uint8_t can = YMODEM_CAN;
+
+    ymodem_receiver_start(&parser);
+    mock_response_sent = false;
+    mock_event_called = false;
+    ymodem_receiver_parse(&parser, &can, 1);
+    ymodem_receiver_parse(&parser, &can, 1);
+
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_IDLE, parser.stage);
+    TEST_ASSERT_EQUAL(0, parser.buffer.tx_buffer_ack_len);
+    TEST_ASSERT(mock_event_called);
+    TEST_ASSERT_EQUAL(YMODEM_RECV_EVENT_ERROR, mock_last_event_type);
+}
+
+/* 回归: FINISHED 收到格式非法的文件信息帧（文件名占满 128 字节）
+ * 必须回 NAK 并计数，不能当成“会话结束” */
+void test_regression_malformed_file_info_replies_nak(void)
+{
+    uint8_t frame[YMODEM_SOH_FRAME_LEN_BYTE];
+    uint8_t bad_info[YMODEM_SOH_DATA_LEN_BYTE];
+
+    regress_finish_one_file();
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_FINISHED, parser.stage);
+
+    memset(bad_info, 'A', sizeof(bad_info));   /* 无 '\0'、无大小字段 */
+    build_valid_soh_frame(frame, 0, bad_info, sizeof(bad_info));
+
+    mock_response_sent = false;
+    mock_event_called = false;
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+
+    TEST_ASSERT_EQUAL(YMODEM_NAK, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_FINISHED, parser.stage);
+    TEST_ASSERT_EQUAL(1, parser.frame_info.current_frame_error_count);
+    /* 不能误报会话结束 */
+    if (mock_event_called) {
+        TEST_ASSERT_NOT_EQUAL(YMODEM_RECV_EVENT_TRANSFER_FINISHED, mock_last_event_type);
+    }
+}
+
+/* 回归: ESTABLISHING 收到空文件名包（发送方会话结束）→ ACK + IDLE */
+void test_regression_empty_file_info_in_establishing_ends_session(void)
+{
+    uint8_t frame[YMODEM_SOH_FRAME_LEN_BYTE];
+    uint8_t empty_info[YMODEM_SOH_DATA_LEN_BYTE];
+
+    memset(empty_info, 0, sizeof(empty_info));
+    ymodem_receiver_start(&parser);
+    build_valid_soh_frame(frame, 0, empty_info, sizeof(empty_info));
+
+    mock_event_called = false;
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_IDLE, parser.stage);
+    TEST_ASSERT_EQUAL(YMODEM_ACK, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT(mock_event_called);
+    TEST_ASSERT_EQUAL(YMODEM_RECV_EVENT_TRANSFER_FINISHED, mock_last_event_type);
+}
+
+/* 回归: 缓冲区溢出保护触发后不得再写 rx_buffer（不得越界） */
+void test_regression_overflow_guard_never_writes_past_buffer(void)
+{
+    static uint8_t guarded[YMODEM_STX_FRAME_LEN_BYTE + 16];
+    ymodem_receiver_parser_t p;
+    uint8_t junk[64];
+
+    memset(guarded, 0xAA, sizeof(guarded));
+    memset(&p, 0, sizeof(p));
+    ymodem_receiver_create(&p, guarded, YMODEM_STX_FRAME_LEN_BYTE);
+    ymodem_receiver_set_send_response_callback(&p, mock_response_cb, NULL);
+    ymodem_receiver_start(&p);
+
+    /* 白盒构造：字节级状态机停在 WAIT_DATA 而帧长度信息为 0，
+     * 此时 rev_len 会无限增长、永远不会“收完一帧”，只能靠溢出保护兜底 */
+    p.stat = YMODEM_RECV_WAIT_DATA;
+    p.frame_info.current_frame_total_len = 0;
+    p.frame_info.current_frame_rev_len = YMODEM_STX_FRAME_LEN_BYTE;
+    p.frame_info.frame_is_end = false;
+    p.error = YMODEM_ERROR_NONE;
+
+    mock_response_sent = false;
+    memset(junk, 0x55, sizeof(junk));
+    for (int i = 0; i < 8; i++) {
+        ymodem_receiver_parse(&p, junk, sizeof(junk));
+    }
+
+    /* 一个字节都不能写过声明的 rx_buffer_len */
+    for (uint32_t i = YMODEM_STX_FRAME_LEN_BYTE; i < sizeof(guarded); i++) {
+        TEST_ASSERT_EQUAL_HEX8(0xAA, guarded[i]);
+    }
+    TEST_ASSERT_EQUAL(YMODEM_STX_FRAME_LEN_BYTE, p.frame_info.current_frame_rev_len);
+    TEST_ASSERT(mock_response_sent);
+}
+
+/* 回归: 大小串正好占到数据区最后一个字节时，解析不得改写 rx_buffer、不得截断 */
+void test_regression_file_info_size_at_last_byte_parsed_intact(void)
+{
+    uint8_t frame[YMODEM_SOH_FRAME_LEN_BYTE];
+    uint8_t data[YMODEM_SOH_DATA_LEN_BYTE];
+
+    memset(data, 0, sizeof(data));
+    memset(data, 'a', 117);                 /* data[0..116] 文件名 */
+    /* data[117] = '\0' 分隔符 */
+    memcpy(&data[118], "4294967295", 10);   /* 数字占到 data[127] */
+
+    ymodem_receiver_start(&parser);
+    build_valid_soh_frame(frame, 0, data, sizeof(data));
+    mock_event_called = false;
+
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+
+    TEST_ASSERT(mock_event_called);
+    TEST_ASSERT_EQUAL(YMODEM_RECV_EVENT_FILE_INFO, mock_last_event_type);
+    TEST_ASSERT_EQUAL_UINT32(4294967295UL, mock_event_file_size);
+    /* 帧缓冲区原始字节不得被改写 */
+    TEST_ASSERT_EQUAL('5',
+        (char)rx_buf[YMODEM_DATA_BYTE_INDEX + YMODEM_SOH_DATA_LEN_BYTE - 1]);
+}
+
+/* 回归: ESTABLISHING 收到非预期帧（EOT / STX seq=0）必须回 NAK，不能静默 return */
+void test_regression_unexpected_frame_in_establishing_replies_nak(void)
+{
+    uint8_t frame[YMODEM_SOH_FRAME_LEN_BYTE];
+    uint8_t stx[YMODEM_STX_FRAME_LEN_BYTE];
+    uint8_t eot = YMODEM_EOT;
+
+    /* EOT in ESTABLISHING */
+    ymodem_receiver_start(&parser);
+    mock_response_sent = false;
+    ymodem_receiver_parse(&parser, &eot, 1);
+
+    TEST_ASSERT(mock_response_sent);
+    TEST_ASSERT_EQUAL(YMODEM_NAK, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT_EQUAL(1, parser.frame_info.current_frame_error_count);
+    TEST_ASSERT_TRUE(parser.frame_info.frame_is_end);
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_ESTABLISHING, parser.stage);
+
+    /* STX(seq=0) in ESTABLISHING */
+    receiver_reset();
+    ymodem_receiver_start(&parser);
+    mock_response_sent = false;
+    build_valid_stx_frame(stx, 0);
+    ymodem_receiver_parse(&parser, stx, sizeof(stx));
+
+    TEST_ASSERT(mock_response_sent);
+    TEST_ASSERT_EQUAL(YMODEM_NAK, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT_EQUAL(1, parser.frame_info.current_frame_error_count);
+
+    /* 回 NAK 后仍能正常完成握手 */
+    mock_response_sent = false;
+    build_valid_soh_frame(frame, 0, (const uint8_t *)"f1.bin\000" "128", 11);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_ESTABLISHED, parser.stage);
+    TEST_ASSERT_EQUAL(YMODEM_ACK, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT_EQUAL(YMODEM_C, parser.buffer.tx_buffer[1]);
+}
+
+/* 回归: FINISHED 等下一文件时超时要重发 ACK+C（否则发送方等 C、本端等 SOH 互等） */
+void test_regression_finished_poll_resends_ack_c(void)
+{
+    uint8_t frame[YMODEM_SOH_FRAME_LEN_BYTE];
+
+    regress_finish_one_file();
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_FINISHED, parser.stage);
+
+    /* 未超时不得重发 */
+    mock_response_sent = false;
+    mock_time_ms += 500;
+    TEST_ASSERT_FALSE(ymodem_receiver_poll(&parser));
+    TEST_ASSERT_FALSE(mock_response_sent);
+
+    /* 超时 → 重发 ACK+C */
+    mock_time_ms += 1000;
+    mock_response_sent = false;
+    TEST_ASSERT_TRUE(ymodem_receiver_poll(&parser));
+    TEST_ASSERT(mock_response_sent);
+    TEST_ASSERT_EQUAL(2, parser.buffer.tx_buffer_ack_len);
+    TEST_ASSERT_EQUAL(YMODEM_ACK, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT_EQUAL(YMODEM_C, parser.buffer.tx_buffer[1]);
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_FINISHED, parser.stage);
+
+    /* 重发后下一文件仍能正常收下 */
+    build_valid_soh_frame(frame, 0, (const uint8_t *)"f2.bin\000" "64", 10);
+    ymodem_receiver_parse(&parser, frame, sizeof(frame));
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_ESTABLISHED, parser.stage);
+}
+
+/* 回归: FINISHED 重发次数超限后必须发 CAN 并回到 IDLE */
+void test_regression_finished_poll_escalates_to_can_after_limit(void)
+{
+    regress_finish_one_file();
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_FINISHED, parser.stage);
+
+    mock_event_called = false;
+    for (int i = 0; i <= (int)YMODEM_RETRANSMISSION_MAX_COUNT; i++) {
+        mock_time_ms += 1000;
+        ymodem_receiver_poll(&parser);
+    }
+
+    TEST_ASSERT_EQUAL(YMODEM_STAGE_IDLE, parser.stage);
+    TEST_ASSERT_EQUAL(2, parser.buffer.tx_buffer_ack_len);
+    TEST_ASSERT_EQUAL(YMODEM_CAN, parser.buffer.tx_buffer[0]);
+    TEST_ASSERT(mock_event_called);
+    TEST_ASSERT_EQUAL(YMODEM_RECV_EVENT_ERROR, mock_last_event_type);
+}
+
+/* ================================================================ */
 /*  Main                                                              */
 /* ================================================================ */
 
@@ -1126,7 +1517,7 @@ int ymodem_run_test_receiver(void)
 
     /* Start */
     RUN_TEST(test_start_returns_true_on_success);
-    RUN_TEST(test_start_sets_establishing_no_response);
+    RUN_TEST(test_start_sends_initial_C);
     RUN_TEST(test_poll_response_is_C_byte);
 
     /* Noise / invalid data */
@@ -1203,6 +1594,22 @@ int ymodem_run_test_receiver(void)
     RUN_TEST(test_mid_frame_returns_wait_more_not_garbage);
     RUN_TEST(test_stx_ignored_in_establishing_no_file_info_yet);
     RUN_TEST(test_finished_state_sends_nak_for_non_file_info);
+
+    /* 缺陷回归（多文件 / 重传 / 超时 / 边界） */
+    RUN_TEST(test_regression_finished_increments_frame_number_for_next_file);
+    RUN_TEST(test_regression_second_file_completes);
+    RUN_TEST(test_regression_finished_duplicate_eot_replies_ack_c);
+    RUN_TEST(test_regression_resend_data_frame_replies_ack_only);
+    RUN_TEST(test_regression_finishing_non_eot_counts_and_recovers);
+    RUN_TEST(test_regression_finishing_repeated_error_escalates_to_can);
+    RUN_TEST(test_regression_can_cancel_sends_no_response);
+    RUN_TEST(test_regression_malformed_file_info_replies_nak);
+    RUN_TEST(test_regression_empty_file_info_in_establishing_ends_session);
+    RUN_TEST(test_regression_overflow_guard_never_writes_past_buffer);
+    RUN_TEST(test_regression_file_info_size_at_last_byte_parsed_intact);
+    RUN_TEST(test_regression_unexpected_frame_in_establishing_replies_nak);
+    RUN_TEST(test_regression_finished_poll_resends_ack_c);
+    RUN_TEST(test_regression_finished_poll_escalates_to_can_after_limit);
 
     return UNITY_END();
 }

@@ -120,10 +120,11 @@ struct ymodem_sender_event {
     ymodem_sender_event_type_t type;       /**< 事件类型 */
     uint32_t  file_index;                  /**< 文件索引号 */
     char*     file_name;                   /**< 文件名（仅 FILE_INFO 有效） */
-    uint32_t  file_size;                   /**< 文件总大小（仅 FILE_INFO 有效） */
+    uint32_t  file_size;                   /**< 文件总大小（仅 FILE_INFO 有效，可在回调中直接写入） */
     uint8_t*  data;                        /**< 数据指针（仅 DATA_PACKET 有效，指向 tx_buffer 数据区） */
-    uint32_t  data_seq;                    /**< 数据包序号（仅 DATA_PACKET 有效） */
-    uint32_t  data_len;                    /**< 数据长度（仅 DATA_PACKET 有效，用户应赋值） */
+    uint32_t  data_seq;                    /**< 数据包序号（仅 DATA_PACKET 有效，等于帧头序号：文件信息帧 0，首数据帧 1） */
+    uint32_t  data_len;                    /**< 数据长度（仅 DATA_PACKET 有效）：每帧回调前已清零；
+                                                置 0 或用 0 不赋值 = 使用满帧容量；超过帧容量会被截断到容量 */
 };
 
 /** @brief Ymodem 发送器主结构体 */
@@ -183,11 +184,11 @@ bool ymodem_sender_set_send_packet_callback(ymodem_sender_t* send,
  * @param send 发送器实例
  * @param data 接收方响应数据
  * @param len  数据长度
- * @return ymodem_error_e 本次调用的处理结果：
+ * @return ymodem_error_e 本次调用的处理结果（同时保留在 send->error 中）：
  *         - ::YMODEM_ERROR_NONE    响应被成功处理
  *         - ::YMODEM_ERROR_GARBAGE   数据非 Ymodem 响应，责任链应解锁
  *         - ::YMODEM_ERROR_WAIT_MORE 未触发处理（如等待第二个 CAN）
- *         - 其他错误码              重发/超限/CAN 取消等
+ *         - 其他错误码              重发(RESEND)/超限/CAN 取消等
  */
 ymodem_error_e ymodem_sender_parse(ymodem_sender_t* send, const uint8_t* data, uint32_t len);
 
@@ -197,9 +198,12 @@ ymodem_error_e ymodem_sender_parse(ymodem_sender_t* send, const uint8_t* data, u
  * 需在主循环中定期调用。检测发包后是否在 YMODEM_TIMEOUT_MS 内收到响应。
  * 超时后自动触发重传逻辑。
  *
+ * 注：ESTABLISHING 阶段只是在等接收方的 'C'，本端尚未发出任何帧，
+ * 该阶段的超时不计入帧重传次数（不会因此发出 CAN）。
+ *
  * @param send 发送器实例
  * @return true  触发了超时处理（重传或发送 CAN）
- * @return false 未超时、IDLE 状态或 send 为 NULL
+ * @return false 未超时、等待握手 'C'、IDLE/ABORTED 状态或 send 为 NULL
  */
 bool ymodem_sender_poll(ymodem_sender_t* send);
 
